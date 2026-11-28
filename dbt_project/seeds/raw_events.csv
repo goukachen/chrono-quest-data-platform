@@ -1,0 +1,8 @@
+event_id,user_id,event_type,stage_id,duration_sec,event_timestamp_utc
+E1001,U001,login,,0,2026-11-20 00:10:00
+E1002,U001,stage_clear,STG_05,320,2026-11-20 00:25:00
+E1003,U002,login,,0,2026-11-20 02:00:00
+E1003,U002,login,,0,2026-11-20 02:00:00
+E1004,U002,stage_fail,STG_08,180,2026-11-20 02:15:00
+E1005,U003,login,,0,2026-11-20 14:00:00
+E1006,U004,stage_clear,STG_99,10,2026-11-20 01:00:00

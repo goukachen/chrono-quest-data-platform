@@ -1,0 +1,64 @@
+name: 'chrono_quest'
+version: '1.0.0'
+config-version: 2
+
+profile: 'chrono_quest'
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+seeds:
+  chrono_quest:
+    +schema: raw_game_ops
+    +quote_columns: false
+    raw_users:
+      +column_types:
+        user_id: string
+        username: string
+        platform: string
+        country: string
+        is_test_account: bool
+        created_at_utc: timestamp
+    raw_events:
+      +column_types:
+        event_id: string
+        user_id: string
+        event_type: string
+        stage_id: string
+        duration_sec: int64
+        event_timestamp_utc: timestamp
+    raw_payments:
+      +column_types:
+        payment_id: string
+        user_id: string
+        item_name: string
+        amount: numeric
+        currency: string
+        paid_at_utc: timestamp
+    raw_cs_tickets:
+      +column_types:
+        ticket_id: string
+        user_id: string
+        category: string
+        status: string
+        message: string
+        created_at_utc: timestamp
+
+models:
+  chrono_quest:
+    staging:
+      +schema: staging
+      +materialized: view
+    intermediate:
+      +materialized: ephemeral
+    marts:
+      +schema: analytics_marts
+      +materialized: table

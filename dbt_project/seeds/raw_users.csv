@@ -1,0 +1,6 @@
+user_id,username,platform,country,is_test_account,created_at_utc
+U001,Kaito_JP,iOS,JP,false,2026-10-01 01:15:00
+U002,Sakura_99,Android,JP,false,2026-10-02 04:30:00
+U003,DragonSlayer,PC,US,false,2026-10-03 12:00:00
+U004,QA_Tester_01,iOS,JP,true,2026-10-01 00:00:00
+U005,RogueKnight,Switch,JP,false,2026-10-05 08:20:00

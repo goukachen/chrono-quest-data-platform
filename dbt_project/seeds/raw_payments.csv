@@ -1,0 +1,5 @@
+payment_id,user_id,item_name,amount,currency,paid_at_utc
+P5001,U001,Monthly_Pass,1200,JPY,2026-11-20 00:30:00
+P5002,U001,Gem_Pack_Large,10000,JPY,2026-11-20 01:05:00
+P5003,U003,Starter_Bundle,10,USD,2026-11-20 14:10:00
+P5004,U002,Gem_Pack_Small,-1200,JPY,2026-11-20 03:00:00

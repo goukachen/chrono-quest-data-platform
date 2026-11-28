@@ -1,0 +1,155 @@
+version: 2
+
+models:
+  - name: fct_daily_kpi_summary
+    description: >
+      [JA] ゲーム全体のJST日次KPIサマリーテーブル（BIダッシュボード向け）。テストアカウントを除外し、DAU・課金ユーザー数・総売上（JPY）・ARPPUを集計します。
+      [EN] Daily game-wide KPI summary table in JST for BI dashboards. Aggregates DAU, paying users, total revenue (JPY), and ARPPU while excluding test accounts.
+    columns:
+      - name: metric_date_jst
+        description: >
+          [JA] 集計対象日（日本標準時 Asia/Tokyo の DATE 型）。本テーブルの主キー兼パーティションキー。
+          [EN] Target aggregation date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the primary key and partition column.
+        tests:
+          - unique
+          - not_null
+      - name: dau
+        description: >
+          [JA] 日次アクティブユーザー数。対象JST日に1件以上のゲーム内イベント（重複排除済み）を発生させた非テストユーザーのユニーク数。
+          [EN] Daily Active Users. Distinct count of non-test players who generated at least one deduplicated gameplay event on the target JST date.
+        tests:
+          - not_null
+      - name: paying_users
+        description: >
+          [JA] 日次課金ユーザー数。対象JST日の純課金額（daily_revenue_jpy）が 0 より大きいユニークプレイヤー数。
+          [EN] Daily paying users. Distinct count of non-test players whose net daily revenue (daily_revenue_jpy) on the target JST date is strictly greater than 0.
+        tests:
+          - not_null
+      - name: total_revenue_jpy
+        description: >
+          [JA] 対象JST日の総売上金額（日本円 NUMERIC）。USD 決済は 1 USD = 150 JPY で換算して合算します。
+          [EN] Total daily gross revenue in Japanese Yen (NUMERIC). USD transactions are converted at 1 USD = 150 JPY.
+        tests:
+          - not_null
+      - name: arppu_jpy
+        description: >
+          [JA] 課金ユーザー1人あたり平均売上（円）。total_revenue_jpy / NULLIF(paying_users, 0) を小数第2位で丸めた値（課金ユーザー0人の場合は NULL）。
+          [EN] Average Revenue Per Paying User in JPY, computed as ROUND(SAFE_DIVIDE(total_revenue_jpy, NULLIF(paying_users, 0)), 2). Returns NULL when paying_users is 0.
+      - name: total_login_count
+        description: >
+          [JA] 対象JST日に発生した非テストユーザーの総ログインイベント回数。
+          [EN] Total count of deduplicated login events triggered by non-test players on the target JST date.
+        tests:
+          - not_null
+      - name: total_stage_clear_count
+        description: >
+          [JA] 対象JST日に発生した非テストユーザーの総ステージクリア回数。
+          [EN] Total count of stage_clear events triggered by non-test players on the target JST date.
+        tests:
+          - not_null
+      - name: total_stage_fail_count
+        description: >
+          [JA] 対象JST日に発生した非テストユーザーの総ステージ失敗回数。
+          [EN] Total count of stage_fail events triggered by non-test players on the target JST date.
+        tests:
+          - not_null
+      - name: total_cs_ticket_count
+        description: >
+          [JA] 対象JST日に起票された非テストユーザーのカスタマーサポート問い合わせ件数。
+          [EN] Total count of customer support tickets created by non-test players on the target JST date.
+        tests:
+          - not_null
+
+  - name: mart_ai_player_churn_context
+    description: >
+      [JA] 生成AI（RAG / Text-to-SQL / 離脱予兆分析）向けのプレイヤー単位ワイドテーブル。username やメールアドレスなどのPIIを完全に除外し、累計LTV・直近ステージ失敗・未解決CS問い合わせ・自然言語サマリーを保持します。
+      [EN] Player-grain wide semantic mart for Generative AI (RAG / Text-to-SQL / churn prediction). Strictly excludes PII such as username or email while combining cumulative LTV, latest stage failures, open CS tickets, churn risk tier, and a natural-language context summary.
+    columns:
+      - name: user_id
+        description: >
+          [JA] 非テストプレイヤーを一意に識別する主キー。PII保護のため username は保持せず user_id のみを利用します。
+          [EN] Primary key uniquely identifying each non-test player. Only user_id is retained to comply with PII isolation policies.
+        tests:
+          - unique
+          - not_null
+      - name: platform
+        description: >
+          [JA] プレイヤーの利用プラットフォーム（例: iOS, Android, PC）。クラスタリングキーの1つ。
+          [EN] Player device platform (e.g., iOS, Android, PC). Used as a clustering column.
+        tests:
+          - not_null
+      - name: country
+        description: >
+          [JA] プレイヤーの登録国コード（大文字 ISO-3166 alpha-2）。
+          [EN] Player registration country code in uppercase ISO-3166 alpha-2 format.
+        tests:
+          - not_null
+      - name: created_at_jst
+        description: >
+          [JA] アカウント作成日時（日本標準時 Asia/Tokyo の DATETIME 型）。
+          [EN] Account registration timestamp converted to Japan Standard Time (Asia/Tokyo, DATETIME).
+        tests:
+          - not_null
+      - name: lifetime_value_jpy
+        description: >
+          [JA] プレイヤーの累計課金額（日本円 NUMERIC、1 USD = 150 JPY 換算）。決済履歴がない場合は 0。
+          [EN] Cumulative Lifetime Value in JPY (NUMERIC, 1 USD = 150 JPY). Defaults to 0 when the player has no payment records.
+        tests:
+          - not_null
+      - name: total_payment_count
+        description: >
+          [JA] プレイヤーの累計決済レコード件数。決済履歴がない場合は 0。
+          [EN] Total count of payment records for the player. Defaults to 0 when none exist.
+        tests:
+          - not_null
+      - name: total_stage_fail_count
+        description: >
+          [JA] プレイヤーの累計ステージ失敗（stage_fail）回数。失敗がない場合は 0。
+          [EN] Cumulative count of stage_fail events for the player. Defaults to 0 when none exist.
+        tests:
+          - not_null
+      - name: last_failed_stage_id
+        description: >
+          [JA] 最も直近（event_timestamp_jst 降順）で失敗したステージID。失敗履歴がない場合は NULL。
+          [EN] Stage ID of the most recent stage_fail event (ordered by event_timestamp_jst DESC). NULL if the player has never failed a stage.
+      - name: last_stage_fail_at_jst
+        description: >
+          [JA] 直近ステージ失敗の発生日時（JST DATETIME）。失敗履歴がない場合は NULL。
+          [EN] Timestamp (JST DATETIME) of the player's most recent stage_fail event. NULL if none exist.
+      - name: last_active_at_jst
+        description: >
+          [JA] 直近のゲーム内イベント発生日時（JST DATETIME）。イベント履歴がない場合は NULL。
+          [EN] Timestamp (JST DATETIME) of the player's latest gameplay event. NULL if no events exist.
+      - name: open_ticket_count
+        description: >
+          [JA] 現在未解決（ticket_status が open または in_progress）のカスタマーサポート問い合わせ件数。
+          [EN] Count of currently unresolved customer support tickets (ticket_status in 'open', 'in_progress').
+        tests:
+          - not_null
+      - name: latest_open_ticket_category
+        description: >
+          [JA] 直近の未解決CS問い合わせカテゴリ（bug_report, billing, account 等）。未解決チケットがない場合は NULL。
+          [EN] Category of the most recent unresolved CS ticket. NULL when open_ticket_count is 0.
+      - name: latest_open_ticket_message
+        description: >
+          [JA] 直近の未解決CS問い合わせ本文。LLM/RAGによる離脱要因分析に利用します。
+          [EN] Message text of the most recent unresolved CS ticket, used by LLMs/RAG for churn root-cause analysis.
+      - name: latest_open_ticket_at_jst
+        description: >
+          [JA] 直近の未解決CS問い合わせ起票日時（JST DATETIME）。未解決チケットがない場合は NULL。
+          [EN] Creation timestamp (JST DATETIME) of the most recent unresolved CS ticket. NULL when none exist.
+      - name: churn_risk_level
+        description: >
+          [JA] 離脱リスク区分（High / Medium / Low）。High: 未解決CSチケットあり かつ（ステージ失敗あり または 最新未解決チケットが bug_report）、Medium: 未解決CSチケットあり または ステージ失敗あり、Low: その他。
+          [EN] Player churn risk tier (High / Medium / Low). High: open_ticket_count > 0 AND (total_stage_fail_count > 0 OR latest_open_ticket_category = 'bug_report'); Medium: open_ticket_count > 0 OR total_stage_fail_count > 0; Low: all others.
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['High', 'Medium', 'Low']
+      - name: ai_context_summary
+        description: >
+          [JA] CONCAT で生成された構造化自然言語コンテキスト要約。プレイヤー属性・リスク区分・累計LTV・ステージ失敗・未解決CS内容を1文字列に統合し、RAG検索やプロンプト注入に直接利用します。
+          [EN] Structured natural-language context summary built with CONCAT. Combines player attributes, churn risk tier, LTV, stage failures, and open CS details into a non-null string ready for RAG retrieval and LLM prompting.
+        tests:
+          - not_null

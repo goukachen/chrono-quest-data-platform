@@ -1,0 +1,4 @@
+ticket_id,user_id,category,status,message,created_at_utc
+T9001,U002,bug_report,open,STG_08のボス戦でアプリが強制終了します。課金したのに進めないため引退を考えています。,2026-11-20 02:30:00
+T9002,U001,billing,resolved,月間パスの特典アイテムが反映されるまで5分ほどかかりましたが、現在は正常です。,2026-11-20 00:40:00
+T9003,U003,account,open,Cannot link my PC account to mobile device. Need help urgently.,2026-11-20 14:30:00

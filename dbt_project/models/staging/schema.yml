@@ -1,0 +1,135 @@
+version: 2
+
+models:
+  - name: stg_users
+    description: "Cleaned player master view excluding QA/test accounts, with registration timestamp converted to JST."
+    columns:
+      - name: user_id
+        description: "Primary key identifying each unique player."
+        tests:
+          - unique
+          - not_null
+      - name: username
+        description: "In-game player display name (retained in staging only; excluded from AI marts)."
+        tests:
+          - not_null
+      - name: platform
+        description: "Player device platform; validated against supported platforms (iOS, Android, PC)."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['iOS', 'Android', 'PC']
+      - name: country
+        description: "ISO-3166 alpha-2 country code in uppercase."
+        tests:
+          - not_null
+      - name: is_test_account
+        description: "Boolean flag indicating internal QA/test account status (always false in staging)."
+        tests:
+          - not_null
+      - name: created_at_jst
+        description: "Account creation timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null
+
+  - name: stg_events
+    description: "Deduplicated gameplay telemetry events view with empty stage_id normalized to NULL and timestamps converted to JST."
+    columns:
+      - name: event_id
+        description: "Primary key identifying each deduplicated telemetry event."
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: "Foreign key referencing the player who triggered the event."
+        tests:
+          - not_null
+      - name: event_type
+        description: "Standardized telemetry event type."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['login', 'stage_clear', 'stage_fail']
+      - name: stage_id
+        description: "Stage identifier for stage-related events; NULL for non-stage events such as login."
+      - name: duration_sec
+        description: "Duration of the event in seconds."
+        tests:
+          - not_null
+      - name: event_timestamp_jst
+        description: "Event occurrence timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null
+
+  - name: stg_payments
+    description: "Standardized payment transactions view with USD converted to JPY (1 USD = 150 JPY) and timestamps converted to JST."
+    columns:
+      - name: payment_id
+        description: "Primary key identifying each payment transaction."
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: "Foreign key referencing the paying player."
+        tests:
+          - not_null
+      - name: item_name
+        description: "Purchased in-game item or bundle name."
+        tests:
+          - not_null
+      - name: original_amount
+        description: "Transaction amount in the original billing currency."
+        tests:
+          - not_null
+      - name: currency
+        description: "ISO-4217 currency code of the original transaction."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['JPY', 'USD']
+      - name: amount_jpy
+        description: "Transaction amount normalized to JPY (1 USD = 150 JPY)."
+        tests:
+          - not_null
+      - name: paid_at_jst
+        description: "Payment completion timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null
+
+  - name: stg_cs_tickets
+    description: "Standardized customer support tickets view with normalized category/status and timestamps converted to JST."
+    columns:
+      - name: ticket_id
+        description: "Primary key identifying each customer support ticket."
+        tests:
+          - unique
+          - not_null
+      - name: user_id
+        description: "Foreign key referencing the player who submitted the ticket."
+        tests:
+          - not_null
+      - name: ticket_category
+        description: "Normalized support ticket category."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['bug_report', 'billing', 'account']
+      - name: ticket_status
+        description: "Normalized support ticket lifecycle status."
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['open', 'in_progress', 'resolved', 'closed']
+      - name: ticket_message
+        description: "Trimmed customer inquiry text."
+        tests:
+          - not_null
+      - name: created_at_jst
+        description: "Ticket creation timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null
