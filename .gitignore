@@ -1,0 +1,32 @@
+# Terraform local working files and sensitive variables
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Credentials and environment secrets
+*.json
+.env
+.env.*
+
+# dbt artifacts and logs
+target/
+dbt_packages/
+logs/
+
+# Python and OS noise
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db
