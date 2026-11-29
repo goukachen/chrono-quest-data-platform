@@ -1,4 +1,4 @@
-"""Automated GitHub Models AI SQL governance reviewer for GitHub Actions PRs."""
+"""Automated DeepSeek AI SQL governance reviewer for GitHub Actions PRs."""
 
 import os
 import sys
@@ -32,15 +32,15 @@ def build_review_prompt(agents_md: str, diff_content: str) -> str:
 
 
 def main() -> None:
-    """Read PR SQL/YAML diff, invoke GitHub Models review, and write review_comment.md."""
+    """Read PR SQL/YAML diff, invoke DeepSeek API review, and write review_comment.md."""
     diff_path = Path("pr_diff.txt")
     if not diff_path.exists() or not diff_path.read_text(encoding="utf-8").strip():
         print("No SQL or YAML changes detected. Skipping AI review.")
         return
 
-    api_key = os.environ.get("GITHUB_TOKEN", "").strip()
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
-        print("Error: GITHUB_TOKEN environment variable is not set.", file=sys.stderr)
+        print("Error: DEEPSEEK_API_KEY environment variable is not set.", file=sys.stderr)
         sys.exit(1)
 
     diff_content = diff_path.read_text(encoding="utf-8")
@@ -48,24 +48,28 @@ def main() -> None:
     agents_md = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
 
     prompt = build_review_prompt(agents_md, diff_content)
-    model_name = os.environ.get("GITHUB_MODEL", "openai/gpt-4o-mini")
+    base_url = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip()
+    model_name = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip()
 
-    client = OpenAI(base_url="https://models.github.ai/inference", api_key=api_key)
+    client = OpenAI(base_url=base_url, api_key=api_key)
     response = client.chat.completions.create(
         model=model_name,
         messages=[{"role": "user", "content": prompt}],
     )
 
-    review_text = (
-        (response.choices[0].message.content or "").strip()
-        if response.choices
-        else ""
-    )
-    if not review_text:
-        print("Error: GitHub Models API returned an empty review response.", file=sys.stderr)
+    if isinstance(response, str) or not getattr(response, "choices", None):
+        print(
+            f"Error: Unexpected response from DeepSeek API: {response!r}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    comment_body = f"## 🤖 AI SQL Governance Review (GitHub Models)\n\n{review_text}\n"
+    review_text = (response.choices[0].message.content or "").strip()
+    if not review_text:
+        print("Error: DeepSeek API returned an empty review response.", file=sys.stderr)
+        sys.exit(1)
+
+    comment_body = f"## 🤖 AI SQL Governance Review (DeepSeek)\n\n{review_text}\n"
     Path("review_comment.md").write_text(comment_body, encoding="utf-8")
     print(f"Generated review_comment.md using model '{model_name}'.")
 
