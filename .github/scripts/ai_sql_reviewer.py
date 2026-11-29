@@ -1,10 +1,10 @@
-"""Automated Gemini AI SQL governance reviewer for GitHub Actions PRs."""
+"""Automated GitHub Models AI SQL governance reviewer for GitHub Actions PRs."""
 
 import os
 import sys
 from pathlib import Path
 
-from google import genai
+from openai import OpenAI
 
 
 def build_review_prompt(agents_md: str, diff_content: str) -> str:
@@ -32,15 +32,15 @@ def build_review_prompt(agents_md: str, diff_content: str) -> str:
 
 
 def main() -> None:
-    """Read PR SQL/YAML diff, invoke Gemini API review, and write review_comment.md."""
+    """Read PR SQL/YAML diff, invoke GitHub Models review, and write review_comment.md."""
     diff_path = Path("pr_diff.txt")
     if not diff_path.exists() or not diff_path.read_text(encoding="utf-8").strip():
         print("No SQL or YAML changes detected. Skipping AI review.")
         return
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    api_key = os.environ.get("GITHUB_TOKEN", "").strip()
     if not api_key:
-        print("Error: GEMINI_API_KEY environment variable is not set.", file=sys.stderr)
+        print("Error: GITHUB_TOKEN environment variable is not set.", file=sys.stderr)
         sys.exit(1)
 
     diff_content = diff_path.read_text(encoding="utf-8")
@@ -48,20 +48,24 @@ def main() -> None:
     agents_md = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
 
     prompt = build_review_prompt(agents_md, diff_content)
-    model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = os.environ.get("GITHUB_MODEL", "openai/gpt-4o-mini")
 
-    client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
+    client = OpenAI(base_url="https://models.github.ai/inference", api_key=api_key)
+    response = client.chat.completions.create(
         model=model_name,
-        contents=prompt,
+        messages=[{"role": "user", "content": prompt}],
     )
 
-    review_text = (response.text or "").strip()
+    review_text = (
+        (response.choices[0].message.content or "").strip()
+        if response.choices
+        else ""
+    )
     if not review_text:
-        print("Error: Gemini API returned an empty review response.", file=sys.stderr)
+        print("Error: GitHub Models API returned an empty review response.", file=sys.stderr)
         sys.exit(1)
 
-    comment_body = f"## 🤖 Gemini AI SQL Governance Review\n\n{review_text}\n"
+    comment_body = f"## 🤖 AI SQL Governance Review (GitHub Models)\n\n{review_text}\n"
     Path("review_comment.md").write_text(comment_body, encoding="utf-8")
     print(f"Generated review_comment.md using model '{model_name}'.")
 

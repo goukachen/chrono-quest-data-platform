@@ -10,6 +10,7 @@ on:
 permissions:
   contents: read
   pull-requests: write  # 允许向 PR 写入 Review 评论
+  models: read
 
 jobs:
   # 任务 1：离线验证 dbt 语法、宏路由与 DAG 依赖图（无需 GCP 密钥，安全零成本）
@@ -52,16 +53,16 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install google-genai SDK
-        run: pip install google-genai
+      - name: Install openai SDK
+        run: pip install openai
 
       - name: Extract SQL and YAML diff
         run: |
           git diff origin/${{ github.base_ref }}...HEAD -- 'dbt_project/**/*.sql' 'dbt_project/**/*.yml' > pr_diff.txt
 
-      - name: Run Gemini Reviewer
+      - name: Run AI SQL Reviewer
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python .github/scripts/ai_sql_reviewer.py
 
       - name: Post Review Comment to PR
