@@ -140,3 +140,4 @@ select
         ', Message: ', coalesce(latest_open_ticket_message, 'No open tickets'), ')'
     ) as ai_context_summary
 from joined
+-- Trigger dbt CI and Gemini AI SQL Review
