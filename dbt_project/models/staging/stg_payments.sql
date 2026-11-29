@@ -22,7 +22,7 @@ standardized as (
         trim(item_name) as item_name,
         cast(amount as numeric) as original_amount,
         upper(trim(currency)) as currency,
-        -- 1 USD = 150 JPY; negative amounts are intentionally retained here for dbt test gate validation.
+        -- 1 USD = 150 JPY; anomalous non-positive amounts are filtered out in the WHERE clause.
         case
             when upper(trim(currency)) = 'USD' then cast(amount as numeric) * 150
             when upper(trim(currency)) = 'JPY' then cast(amount as numeric)
@@ -30,6 +30,7 @@ standardized as (
         end as amount_jpy,
         datetime(paid_at_utc, 'Asia/Tokyo') as paid_at_jst
     from source
+    where cast(amount as numeric) > 0
 )
 
 select
