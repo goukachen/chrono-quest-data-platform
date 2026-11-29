@@ -113,9 +113,10 @@ chrono-quest-data-platform/
 │   └── tests/
 │       └── assert_positive_payment_amount.sql     # 課金額正値検証カスタムテスト（amount_jpy > 0）
 ├── .github/
+│   ├── scripts/
+│   │   └── ai_sql_reviewer.py                     # Gemini API (`google-genai`) を用いた SQL 審査スクリプト
 │   └── workflows/
-│       ├── dbt_ci_and_ai_review.yml               # PR トリガーの dbt parse + Gemini レビューワークフロー
-│       └── ai_sql_reviewer.py                     # Gemini API (`google-genai`) を用いた SQL 審査スクリプト
+│       └── dbt_ci_and_ai_review.yml               # PR トリガーの dbt parse + Gemini レビューワークフロー
 └── docs/
     └── images/                                    # テスト実行証跡・リネージ・AI PR レビュー画像
 ```
