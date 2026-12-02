@@ -271,6 +271,36 @@ dbt docs generate --project-dir dbt_project --profiles-dir dbt_project
 dbt docs serve --project-dir dbt_project --profiles-dir dbt_project
 ```
 
+### Step 4: Cloud Run デプロイ（Streamlit Text-to-SQL デモ） / Cloud Run Deployment
+
+**[JA]**  
+`ai_demo/app.py`（dbt メタデータ駆動・100MB 課金上限・Read-Only ガードレール付き Text-to-SQL デモ）は、ルート直下の [Dockerfile](Dockerfile) および [.dockerignore](.dockerignore) を用いて Google Cloud Run へワンコマンドでデプロイできます。  
+実行時の認証には Terraform で構築済みの最小権限サービスアカウント（`ai-agent-reader`：`analytics_marts` のみ読み取り可能・静的鍵 JSON 不使用）を `--service-account` で割り当て、`--min-instances 0` によりアイドル時のコストをゼロに抑えます。
+
+**[EN]**  
+The Streamlit Text-to-SQL demo ([ai_demo/app.py](ai_demo/app.py)) can be deployed directly to Google Cloud Run using the root [Dockerfile](Dockerfile) and [.dockerignore](.dockerignore). It attaches the least-privilege `ai-agent-reader` Service Account (`analytics_marts` read-only, keyless ADC) via `--service-account` and uses `--min-instances 0` to scale to zero when idle.
+
+```bash
+# 1. Cloud Run / Cloud Build / Artifact Registry API を有効化
+gcloud services enable \
+  run.googleapis.com \
+  cloudbuild.googleapis.com \
+  artifactregistry.googleapis.com \
+  --project="<YOUR_GCP_PROJECT_ID>"
+
+# 2. ソースからコンテナビルド＆Cloud Run デプロイ（最小権限 SA + Scale-to-Zero）
+gcloud run deploy chrono-quest-ai-demo \
+  --source . \
+  --region asia-northeast1 \
+  --project "<YOUR_GCP_PROJECT_ID>" \
+  --service-account "ai-agent-reader@<YOUR_GCP_PROJECT_ID>.iam.gserviceaccount.com" \
+  --min-instances 0 \
+  --allow-unauthenticated \
+  --set-env-vars "GCP_PROJECT_ID=<YOUR_GCP_PROJECT_ID>,LLM_PROVIDER=gemini,GEMINI_API_KEY=<YOUR_GEMINI_API_KEY>,DEEPSEEK_API_KEY=<YOUR_DEEPSEEK_API_KEY>"
+```
+
+> **Security Tip**: 本番運用では API キーを `--set-env-vars` の平文で渡す代わりに、Secret Manager と `--set-secrets` を利用してください。
+
 ---
 
 ## License & Governance

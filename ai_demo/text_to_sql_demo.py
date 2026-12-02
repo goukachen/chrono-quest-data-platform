@@ -1,0 +1,744 @@
+"""Minimal, read-only, metadata-driven Text-to-SQL CLI demo for Chrono Quest."""
+
+from __future__ import annotations
+
+import datetime
+import decimal
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from google import genai
+from google.cloud import bigquery
+from openai import OpenAI
+
+_MODULE_DIR = Path(__file__).resolve().parent
+if str(_MODULE_DIR) not in sys.path:
+    sys.path.insert(0, str(_MODULE_DIR))
+
+from security_guardrails import mask_pii_data  # noqa: E402
+
+ALLOWED_DATASET = "analytics_marts"
+MAX_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cost circuit breaker
+MAX_PREVIEW_ROWS = 50
+LLM_TIMEOUT_SECONDS = 20.0
+LLM_TIMEOUT_MS = 20_000
+DEFAULT_LLM_PROVIDER = "gemini"
+SUPPORTED_LLM_PROVIDERS = ("gemini", "deepseek")
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_BQ_LOCATION = "asia-northeast1"
+JST = datetime.timezone(datetime.timedelta(hours=9))
+KNOWLEDGE_BASE_DIR = Path(__file__).resolve().parent / "knowledge_base"
+GAME_OPS_BENCHMARKS_PATH = KNOWLEDGE_BASE_DIR / "game_ops_benchmarks.md"
+INTERNAL_DOCS_DIR = KNOWLEDGE_BASE_DIR / "internal_docs"
+JP_APPSTORE_RSS_URL_TEMPLATE = (
+    "https://itunes.apple.com/jp/rss/topgrossingapplications/limit={limit}/genre=6014/json"
+)
+APPSTORE_RSS_TIMEOUT_SECONDS = 5
+APPSTORE_CACHE_TTL_SECONDS = 3600  # 1 hour TTL
+APPSTORE_FALLBACK_MESSAGE = (
+    "（本日分のApp Storeリアルタイムランキングは一時的に取得できませんでした）"
+)
+_APPSTORE_RANKING_CACHE: dict[int, tuple[float, str]] = {}
+MARTS_SCHEMA_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "dbt_project"
+    / "models"
+    / "marts"
+    / "schema.yml"
+)
+
+FORBIDDEN_SQL_KEYWORDS = (
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "MERGE",
+    "GRANT",
+    "REVOKE",
+    "TRUNCATE",
+    "EXECUTE",
+    "CALL",
+    "EXPORT",
+    "LOAD",
+    "COPY",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SET",
+    "DECLARE",
+    "ASSERT",
+)
+
+_COMMENT_AND_STRING_RE = re.compile(
+    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|--[^\r\n]*|/\*[\s\S]*?\*/"
+)
+_FORBIDDEN_KEYWORD_RE = re.compile(
+    rf"\b(?:{'|'.join(FORBIDDEN_SQL_KEYWORDS)})\b",
+    re.IGNORECASE,
+)
+_SELECT_STAR_RE = re.compile(
+    r"(?i)\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?(?:`?[A-Za-z_][\w]*`?\.)?\*"
+)
+_COMMA_STAR_RE = re.compile(r"(?i),\s*(?:`?[A-Za-z_][\w]*`?\.)?\*")
+_CTE_NAME_RE = re.compile(
+    r"(?i)(?:\bWITH\b|,)\s*`?([A-Za-z_][\w]*)`?\s+AS\s*\("
+)
+_TABLE_REF_PART = r"(?:`[^`]+`|[A-Za-z_][\w-]*)"
+_FROM_JOIN_TARGET_RE = re.compile(
+    rf"(?i)\b(?:FROM|JOIN)\s+(?!\()(?!(?:UNNEST)\s*\()({_TABLE_REF_PART}(?:\s*\.\s*{_TABLE_REF_PART})*)"
+)
+_VALID_IDENT_RE = re.compile(r"^[A-Za-z_][\w-]*$")
+
+
+def load_marts_metadata() -> str:
+    """Load the bilingual marts schema.yml metadata as prompt context."""
+    if not MARTS_SCHEMA_PATH.is_file():
+        raise FileNotFoundError(
+            f"Marts schema metadata file not found: {MARTS_SCHEMA_PATH}"
+        )
+    content = MARTS_SCHEMA_PATH.read_text(encoding="utf-8").strip()
+    if not content:
+        raise FileNotFoundError(
+            f"Marts schema metadata file is empty: {MARTS_SCHEMA_PATH}"
+        )
+    return content
+
+
+load_dbt_metadata = load_marts_metadata
+
+
+def extract_sql(raw_text: str) -> str:
+    """Strip optional markdown code fences and surrounding whitespace from SQL."""
+    text = raw_text.strip()
+    fence_match = re.match(
+        r"^```(?:sql|bigquery)?\s*\n?([\s\S]*?)\n?```$",
+        text,
+        re.IGNORECASE,
+    )
+    if fence_match:
+        return fence_match.group(1).strip()
+    return text
+
+
+def _strip_comments_and_strings(sql: str) -> str:
+    """Replace string literals and SQL comments with spaces for safe inspection."""
+    sanitized = _COMMENT_AND_STRING_RE.sub(" ", sql)
+    if "/*" in sanitized:
+        raise ValueError("Unclosed block comment ('/*') is not allowed.")
+    return sanitized.strip()
+
+
+def _mask_function_from_clauses(sanitized: str) -> str:
+    """Blank out FROM inside EXTRACT(...)/TRIM(...)/SUBSTRING(...) calls."""
+    result = list(sanitized)
+    func_pattern = re.compile(r"\b(?:EXTRACT|TRIM|SUBSTRING)\s*\(", re.IGNORECASE)
+    for match in func_pattern.finditer(sanitized):
+        depth = 1
+        start = match.end()
+        idx = start
+        while idx < len(sanitized) and depth > 0:
+            ch = sanitized[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            idx += 1
+        end = idx
+        segment = sanitized[start:end]
+        for from_match in re.finditer(r"\bFROM\b", segment, re.IGNORECASE):
+            for pos in range(start + from_match.start(), start + from_match.end()):
+                result[pos] = " "
+    return "".join(result)
+
+
+def validate_read_only_sql(sql: str, project_id: str) -> str:
+    """Validate that SQL is single-statement, read-only, non-SELECT*, and marts-scoped."""
+    cleaned = extract_sql(sql).strip()
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].rstrip()
+    if not cleaned:
+        raise ValueError("Generated SQL is empty.")
+
+    sanitized = _strip_comments_and_strings(cleaned)
+    if not sanitized:
+        raise ValueError("Generated SQL contains no executable statements.")
+
+    if ";" in sanitized:
+        raise ValueError("Multiple SQL statements are not allowed.")
+
+    if not re.match(r"^(?:SELECT|WITH)\b", sanitized, re.IGNORECASE):
+        raise ValueError("Only read-only queries starting with SELECT or WITH are allowed.")
+
+    forbidden_match = _FORBIDDEN_KEYWORD_RE.search(sanitized)
+    if forbidden_match:
+        raise ValueError(
+            f"Forbidden SQL keyword detected: {forbidden_match.group(0).upper()}."
+        )
+
+    if re.search(r"\bINFORMATION_SCHEMA\b", sanitized, re.IGNORECASE):
+        raise ValueError("Access to INFORMATION_SCHEMA is not allowed.")
+
+    if _SELECT_STAR_RE.search(sanitized) or _COMMA_STAR_RE.search(sanitized):
+        raise ValueError("SELECT * is prohibited; specify explicit column names.")
+
+    cte_names = {m.group(1).lower() for m in _CTE_NAME_RE.finditer(sanitized)}
+    table_scan_sql = _mask_function_from_clauses(sanitized)
+
+    real_table_count = 0
+    for match in _FROM_JOIN_TARGET_RE.finditer(table_scan_sql):
+        raw_ref = match.group(1).strip()
+        parts = [
+            part.strip().strip("`")
+            for part in raw_ref.split(".")
+        ]
+
+        if len(parts) == 1 and parts[0].lower() in cte_names:
+            continue
+
+        if len(parts) == 3:
+            proj, dataset, table = parts
+            if proj != project_id:
+                raise ValueError(
+                    f"Cross-project query blocked: '{proj}' != '{project_id}'."
+                )
+            if dataset != ALLOWED_DATASET:
+                raise ValueError(
+                    f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
+                )
+            if not _VALID_IDENT_RE.match(table):
+                raise ValueError(f"Invalid table identifier: '{table}'.")
+            real_table_count += 1
+        elif len(parts) == 2:
+            dataset, table = parts
+            if dataset != ALLOWED_DATASET:
+                raise ValueError(
+                    f"Only dataset '{ALLOWED_DATASET}' may be queried (got '{dataset}')."
+                )
+            if not _VALID_IDENT_RE.match(table):
+                raise ValueError(f"Invalid table identifier: '{table}'.")
+            real_table_count += 1
+        else:
+            raise ValueError(
+                f"Unqualified or malformed table reference '{raw_ref}'. "
+                f"Must reference `{project_id}.{ALLOWED_DATASET}.<table>`."
+            )
+
+    if real_table_count == 0:
+        raise ValueError(
+            f"Query must reference at least one table in `{project_id}.{ALLOWED_DATASET}`."
+        )
+
+    return cleaned
+
+
+def _get_llm_provider() -> str:
+    """Resolve and validate the configured primary LLM provider."""
+    provider = (
+        os.environ.get("LLM_PROVIDER", DEFAULT_LLM_PROVIDER).strip().lower()
+        or DEFAULT_LLM_PROVIDER
+    )
+    if provider not in SUPPORTED_LLM_PROVIDERS:
+        supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
+        raise ValueError(
+            f"Unsupported LLM_PROVIDER '{provider}'. Expected one of: {supported}."
+        )
+    return provider
+
+
+def _call_deepseek(prompt: str, temperature: float) -> str:
+    """Invoke DeepSeek chat completion API via the OpenAI-compatible SDK."""
+    api_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "DEEPSEEK_API_KEY environment variable is not set."
+        )
+    client = OpenAI(
+        base_url=DEEPSEEK_BASE_URL,
+        api_key=api_key,
+        timeout=LLM_TIMEOUT_SECONDS,
+    )
+    response = client.chat.completions.create(
+        model=DEEPSEEK_MODEL,
+        temperature=temperature,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    if not getattr(response, "choices", None):
+        raise RuntimeError(f"Unexpected DeepSeek response: {response!r}")
+    content = (response.choices[0].message.content or "").strip()
+    if not content:
+        raise RuntimeError("DeepSeek returned an empty response.")
+    return content
+
+
+def _get_gemini_model() -> str:
+    """Resolve the configured Gemini model name, defaulting to the latest Flash model."""
+    return os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+
+
+def _call_gemini(prompt: str, temperature: float) -> str:
+    """Invoke Gemini generate_content API via google-genai."""
+    client = genai.Client(
+        http_options=genai.types.HttpOptions(timeout=LLM_TIMEOUT_MS),
+    )
+    response = client.models.generate_content(
+        model=_get_gemini_model(),
+        contents=prompt,
+        config=genai.types.GenerateContentConfig(temperature=temperature),
+    )
+    content = (response.text or "").strip()
+    if not content:
+        raise RuntimeError("Gemini returned an empty response.")
+    return content
+
+
+def _is_gemini_fallback_error(exc: Exception) -> bool:
+    """Check whether a Gemini exception represents a 503/429 or timeout error."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__):
+        return True
+    if getattr(exc, "code", None) in {429, 503, 504}:
+        return True
+    if getattr(exc, "status_code", None) in {429, 503, 504}:
+        return True
+    err_upper = str(exc).upper()
+    return any(
+        token in err_upper
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "504",
+            "TIMEOUT",
+            "TIMED OUT",
+            "DEADLINE_EXCEEDED",
+        )
+    )
+
+
+@dataclass(frozen=True)
+class LLMResult:
+    """Response payload paired with the actual responding provider and model."""
+
+    text: str
+    provider: str
+    model: str
+    used_fallback: bool = False
+
+
+def call_llm_with_meta(
+    prompt: str,
+    temperature: float = 0.0,
+    provider: str | None = None,
+) -> LLMResult:
+    """Call the configured LLM provider with 503/429 fallback and return metadata."""
+    if provider is not None:
+        resolved_provider = provider.strip().lower()
+        if resolved_provider not in SUPPORTED_LLM_PROVIDERS:
+            supported = ", ".join(SUPPORTED_LLM_PROVIDERS)
+            raise ValueError(
+                f"Unsupported LLM_PROVIDER '{resolved_provider}'. Expected one of: {supported}."
+            )
+    else:
+        resolved_provider = _get_llm_provider()
+
+    if resolved_provider == "deepseek":
+        return LLMResult(
+            text=_call_deepseek(prompt, temperature),
+            provider="deepseek",
+            model=DEEPSEEK_MODEL,
+            used_fallback=False,
+        )
+
+    try:
+        return LLMResult(
+            text=_call_gemini(prompt, temperature),
+            provider="gemini",
+            model=_get_gemini_model(),
+            used_fallback=False,
+        )
+    except Exception as exc:
+        if _is_gemini_fallback_error(exc):
+            if os.environ.get("DEEPSEEK_API_KEY", "").strip():
+                print(
+                    "[Fallback] Gemini API unavailable or timed out (20s). "
+                    "Falling back to DeepSeek..."
+                )
+                return LLMResult(
+                    text=_call_deepseek(prompt, temperature),
+                    provider="deepseek",
+                    model=DEEPSEEK_MODEL,
+                    used_fallback=True,
+                )
+            print(
+                "[Hint] Gemini API returned 503/429/timeout and DEEPSEEK_API_KEY is not set; "
+                "set DEEPSEEK_API_KEY to enable automatic fallback.",
+                file=sys.stderr,
+            )
+        raise
+
+
+def call_llm(
+    prompt: str,
+    temperature: float = 0.0,
+    provider: str | None = None,
+) -> str:
+    """Call the configured LLM provider with automatic 503/429 fallback to DeepSeek."""
+    return call_llm_with_meta(
+        prompt,
+        temperature=temperature,
+        provider=provider,
+    ).text
+
+
+def generate_sql_with_meta(
+    project_id: str,
+    schema_yml: str,
+    question: str,
+    provider: str | None = None,
+) -> LLMResult:
+    """Translate a natural-language operations question into BigQuery SQL with metadata."""
+    prompt = f"""You are a senior BigQuery analytics engineer for the mobile game Chrono Quest.
+Convert the user's operations question into a single read-only BigQuery Standard SQL query.
+
+### Strict Rules
+1. Output ONLY raw BigQuery Standard SQL. Do NOT include markdown fences (```), explanations, or comments.
+2. The query MUST start with `SELECT` or `WITH` and be strictly read-only.
+3. ONLY query tables inside `{project_id}.{ALLOWED_DATASET}` using fully-qualified backticked names:
+   - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`
+   - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`
+4. NEVER use `SELECT *` or `table.*`. Always list explicit column names (`COUNT(*)` is allowed).
+5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules (1 USD = 150 JPY), and business definitions in the schema metadata below.
+6. Never query or expose PII; only `user_id` is available and permitted.
+7. Add a sensible `LIMIT` (e.g., `LIMIT 50`) when returning row-level player or ticket records.
+8. For relative time ranges such as "last N days", "最近 N 天", or "直近 N 日", NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`. Always anchor to the actual latest date present in the table (e.g., `ORDER BY metric_date_jst DESC LIMIT N` or filtering relative to `MAX(metric_date_jst)` via a subquery/CTE) so static demo datasets do not return 0 rows due to date drift.
+
+### Governed Marts Metadata (dbt schema.yml)
+```yaml
+{schema_yml}
+```
+
+### User Operations Question
+{question}
+""".strip()
+    return call_llm_with_meta(prompt, temperature=0.0, provider=provider)
+
+
+def generate_sql(
+    project_id: str,
+    schema_yml: str,
+    question: str,
+    provider: str | None = None,
+) -> str:
+    """Translate a natural-language operations question into BigQuery SQL."""
+    return generate_sql_with_meta(
+        project_id,
+        schema_yml,
+        question,
+        provider=provider,
+    ).text
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Convert BigQuery row values into JSON-serializable primitives."""
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, list):
+        return [_to_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    return value
+
+
+def run_bigquery_query(
+    bq_client: bigquery.Client,
+    sql: str,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Execute a validated read-only query against BigQuery with a 100MB billing cap."""
+    job_config = bigquery.QueryJobConfig(maximum_bytes_billed=MAX_BYTES_BILLED)
+    query_job = bq_client.query(sql, job_config=job_config)
+    rows = [
+        {key: _to_json_safe(val) for key, val in row.items()}
+        for row in query_job.result()
+    ]
+    bytes_processed = int(query_job.total_bytes_processed or 0)
+    bytes_billed = int(query_job.total_bytes_billed or 0)
+    return rows, bytes_processed, bytes_billed
+
+
+run_safe_query = run_bigquery_query
+
+
+def load_game_ops_benchmarks() -> str:
+    """Load optional static game operations benchmarks Markdown if present."""
+    if not GAME_OPS_BENCHMARKS_PATH.is_file():
+        return ""
+    try:
+        return GAME_OPS_BENCHMARKS_PATH.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        print(
+            f"[Warning] Failed to read game_ops_benchmarks.md: {exc}",
+            file=sys.stderr,
+        )
+        return ""
+
+
+def load_knowledge_base() -> str:
+    """Load game_ops_benchmarks.md and all internal_docs/*.md files as UTF-8 context."""
+    sections: list[str] = []
+
+    benchmarks = load_game_ops_benchmarks()
+    if benchmarks:
+        sections.append(
+            f"--- [Benchmark Doc: {GAME_OPS_BENCHMARKS_PATH.name}] ---\n{benchmarks}"
+        )
+
+    if INTERNAL_DOCS_DIR.is_dir():
+        for doc_path in sorted(INTERNAL_DOCS_DIR.glob("*.md")):
+            try:
+                content = doc_path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                print(
+                    f"[Warning] Failed to read internal doc {doc_path.name}: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            if content:
+                sections.append(
+                    f"--- [Internal Doc: {doc_path.name}] ---\n{content}"
+                )
+
+    return "\n\n".join(sections)
+
+
+def fetch_jp_appstore_top_grossing_games(limit: int = 20) -> str:
+    """Fetch and cache (1h TTL) Japan App Store Top Grossing Games (genre=6014)."""
+    resolved_limit = max(1, int(limit))
+    now = time.monotonic()
+    cached = _APPSTORE_RANKING_CACHE.get(resolved_limit)
+    if cached is not None:
+        cached_at, cached_text = cached
+        if now - cached_at < APPSTORE_CACHE_TTL_SECONDS:
+            return cached_text
+
+    url = JP_APPSTORE_RSS_URL_TEMPLATE.format(limit=resolved_limit)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "ChronoQuestDataPlatform/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=APPSTORE_RSS_TIMEOUT_SECONDS) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+
+        entries = payload.get("feed", {}).get("entry", [])
+        if isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("App Store RSS feed contained no entries.")
+
+        fetched_at_jst = datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M JST")
+        lines = [
+            f"### Japan App Store Top {min(resolved_limit, len(entries))} Grossing Games "
+            f"(genre=6014, Fetched: {fetched_at_jst})"
+        ]
+        for idx, entry in enumerate(entries[:resolved_limit], start=1):
+            name = str(entry.get("im:name", {}).get("label", "Unknown")).strip()
+            publisher = str(entry.get("im:artist", {}).get("label", "Unknown")).strip()
+            category = str(
+                entry.get("category", {}).get("attributes", {}).get("label", "Games")
+            ).strip()
+            lines.append(f"{idx}. **{name}** — {publisher} (`{category}`)")
+
+        formatted = "\n".join(lines)
+        _APPSTORE_RANKING_CACHE[resolved_limit] = (now, formatted)
+        return formatted
+    except Exception as exc:
+        print(
+            f"[Warning] Failed to fetch JP App Store Top Grossing RSS: {exc}",
+            file=sys.stderr,
+        )
+        return APPSTORE_FALLBACK_MESSAGE
+
+
+def summarize_answer_with_meta(
+    question: str,
+    sql: str,
+    rows: list[dict[str, Any]],
+    provider: str | None = None,
+) -> LLMResult:
+    """Summarize BigQuery results and provide operations recommendations with metadata."""
+    preview_rows = rows[:MAX_PREVIEW_ROWS]
+    raw_rows_json = json.dumps(preview_rows, ensure_ascii=False, indent=2)
+    rows_json, masked_count = mask_pii_data(raw_rows_json)
+    if masked_count > 0:
+        print(f"[Security] Masked {masked_count} PII items before sending to LLM.")
+    knowledge_base_md = load_knowledge_base()
+    appstore_ranking_md = fetch_jp_appstore_top_grossing_games()
+
+    knowledge_section = (
+        f"\n\n### Internal Knowledge Base & Operational Benchmarks\n{knowledge_base_md}"
+        if knowledge_base_md
+        else ""
+    )
+
+    prompt = f"""You are a senior LiveOps & Data Analyst for the cross-platform game Chrono Quest.
+Given the user's question, the executed BigQuery SQL, and the query results:
+1. Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
+2. Summarize the core data conclusions clearly and concisely based strictly on the returned rows (if 0 rows were returned, state that clearly and explain possible reasons).
+3. Provide concrete, actionable game operations (LiveOps / CS / product) recommendations grounded in the observed numbers AND proactively grounded in our internal knowledge base documents:
+   - For high-churn-risk players, VIPs, or open CS tickets, apply the exact response SLAs, compensation caps (300-1,000 Free Chrono Stones), and retention actions from `cs_vip_retention_sop.md`.
+   - For revenue, DAU, or ARPPU trends, connect the analysis to historical lessons from `event_postmortem_limited_gacha.md` (e.g., 48h revenue front-loading, Day-4 -18% DAU lull, 3,000 JPY SSR Lucky Bag) and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md` (e.g., maintaining ARPPU >= 5,000 JPY, next-week rerun, mid-month Collab).
+   - Naturally cite the internal source title in your response (e.g., "参考内部《VIP 流失挽留 SOP》(cs_vip_retention_sop.md)…", "社内の『VIP離脱防止SOP』(cs_vip_retention_sop.md) に基づき…", or "Per our internal VIP Retention SOP (cs_vip_retention_sop.md)…") so the briefing reads like an experienced internal LiveOps lead.
+4. When the question involves revenue, monetization, ARPPU, LiveOps event performance, or market positioning, naturally compare against today's real-time Japan App Store Top Grossing Games ranking. If the user only asks about micro-level details such as an individual player's CS ticket or bug report, do NOT force-mention the App Store ranking.
+Do not invent numbers that are not present in the query results, internal documents, or market context.{knowledge_section}
+
+### Real-Time Market Context (Apple App Store JP)
+{appstore_ranking_md}
+
+User Question:
+{question}
+
+Executed SQL:
+{sql}
+
+Total Rows Returned: {len(rows)} (showing up to {MAX_PREVIEW_ROWS})
+Query Results (JSON):
+{rows_json}
+""".strip()
+    return call_llm_with_meta(prompt, temperature=0.2, provider=provider)
+
+
+def summarize_answer(
+    question: str,
+    sql: str,
+    rows: list[dict[str, Any]],
+    provider: str | None = None,
+) -> str:
+    """Summarize BigQuery results and provide operations recommendations."""
+    return summarize_answer_with_meta(
+        question,
+        sql,
+        rows,
+        provider=provider,
+    ).text
+
+
+def _require_env(name: str) -> str:
+    """Read a required environment variable or exit with a clear message."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        print(
+            f"Error: Required environment variable '{name}' is not set.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return value
+
+
+def main() -> None:
+    """Run the interactive read-only Text-to-SQL operations Q&A CLI loop."""
+    try:
+        provider = _get_llm_provider()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    project_id = _require_env("GCP_PROJECT_ID")
+    if provider == "gemini":
+        _require_env("GEMINI_API_KEY")
+        primary_display = f"{provider} ({_get_gemini_model()})"
+        fallback_enabled = bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+        fallback_display = (
+            f"Enabled ({DEEPSEEK_MODEL} on 503/429)"
+            if fallback_enabled
+            else "Disabled (set DEEPSEEK_API_KEY to enable)"
+        )
+    else:
+        _require_env("DEEPSEEK_API_KEY")
+        primary_display = f"{provider} ({DEEPSEEK_MODEL})"
+        fallback_display = "N/A (DeepSeek is primary)"
+
+    bq_location = os.environ.get("BQ_LOCATION", DEFAULT_BQ_LOCATION).strip()
+
+    try:
+        schema_yml = load_marts_metadata()
+    except OSError as exc:
+        print(f"Error loading marts metadata: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    bq_client = bigquery.Client(project=project_id, location=bq_location)
+
+    print("=" * 64)
+    print("Chrono Quest - Read-Only Text-to-SQL Operations Q&A Demo")
+    print(f"Project: {project_id} | Dataset: {ALLOWED_DATASET} | Location: {bq_location}")
+    print(f"Primary LLM (LLM_PROVIDER): {primary_display}")
+    print(f"DeepSeek Fallback: {fallback_display}")
+    print(f"Max Bytes Billed: {MAX_BYTES_BILLED // (1024 * 1024)} MB")
+    print("Supports Chinese / Japanese / English. Type 'exit' to quit.")
+    print("=" * 64)
+
+    while True:
+        try:
+            question = input("\nAsk a question > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting.")
+            break
+
+        if not question:
+            continue
+        if question.lower() in {"exit", "quit"}:
+            print("Goodbye.")
+            break
+
+        try:
+            raw_sql = generate_sql(project_id, schema_yml, question)
+            safe_sql = validate_read_only_sql(raw_sql, project_id)
+        except ValueError as exc:
+            print(f"\n[Blocked by Read-Only Gate] {exc}")
+            continue
+        except Exception as exc:
+            print(f"\n[SQL Generation Error] {exc}")
+            continue
+
+        print("\n--- Generated Read-Only BigQuery SQL ---")
+        print(safe_sql)
+
+        try:
+            rows, bytes_processed, bytes_billed = run_bigquery_query(bq_client, safe_sql)
+        except Exception as exc:
+            print(f"\n[BigQuery Execution Error] {exc}")
+            continue
+
+        print(
+            f"\n[BigQuery] Rows: {len(rows)} | "
+            f"Bytes Processed: {bytes_processed:,} | Bytes Billed: {bytes_billed:,}"
+        )
+
+        try:
+            summary = summarize_answer(question, safe_sql, rows)
+        except Exception as exc:
+            print(f"\n[Summarization Error] {exc}")
+            continue
+
+        print("\n--- Analysis & Recommendations ---")
+        print(summary)
+
+
+if __name__ == "__main__":
+    main()

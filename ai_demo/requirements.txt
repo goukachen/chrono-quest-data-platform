@@ -1,0 +1,5 @@
+google-cloud-bigquery
+google-genai
+openai
+streamlit
+pandas

@@ -1,0 +1,87 @@
+name: Daily Autonomous LiveOps Report
+
+on:
+  schedule:
+    # 每天日本时间 09:00 JST (UTC 00:00) 自动巡检
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
+
+jobs:
+  generate-daily-report:
+    name: Run Daily LiveOps Inspection Agent
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r ai_demo/requirements.txt
+
+      # 标准 GCP 无密钥认证配置（通过 Workload Identity Federation 绑定最小权限 ai-agent-reader SA）
+      # 需在 GitHub Repository Secrets 中配置 GCP_WORKLOAD_IDENTITY_PROVIDER 与 GCP_SERVICE_ACCOUNT
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Run Daily LiveOps Report Agent
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || 'gemini' }}
+        run: python ai_demo/daily_report_agent.py
+
+      - name: Upload Daily Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-liveops-report-${{ github.run_id }}
+          path: reports/daily_report_*.md
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Propose Knowledge Base Update PR (Human-in-the-Loop)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          KB_LOG="ai_demo/knowledge_base/internal_docs/auto_insights_log.md"
+          PR_BODY="reports/kb_pr_body.md"
+          if git diff --quiet -- "$KB_LOG" || [ ! -f "$PR_BODY" ]; then
+            echo "No knowledge base insight update proposed today."
+            exit 0
+          fi
+
+          JST_DATE="$(TZ=Asia/Tokyo date +%Y-%m-%d)"
+          BRANCH_NAME="chore/kb-auto-insight-${JST_DATE}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$BRANCH_NAME"
+          git add "$KB_LOG"
+          git commit -m "docs(kb): propose LiveOps insight for ${JST_DATE}"
+          git push --force-with-lease origin "$BRANCH_NAME"
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH_NAME" --state open --json number --jq '.[0].number')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Open PR #${EXISTING_PR} already exists for ${BRANCH_NAME}; updated branch."
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH_NAME" \
+              --title "docs(kb): LiveOps Agent 知识库自动更新提案 (${JST_DATE})" \
+              --body-file "$PR_BODY"
+          fi
