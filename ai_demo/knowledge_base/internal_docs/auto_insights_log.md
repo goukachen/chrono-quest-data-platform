@@ -18,3 +18,9 @@ Android/JPのSTG_08で強制終了バグにより進行が物理的にブロッ�
 - **Evidence Metrics**: DAU下降25%, 联系 [MASKED_EMAIL]
 
 限定卡池第4天进入长草期，建议开启复刻活动。
+## [2026-12-02] STG_08 Android/JP Crash-Induced Progression Wall with High-Risk CS Backlog
+- **Category**: `anomaly_postmortem`
+- **Confidence**: `0.90`
+- **Evidence Metrics**: DAU=3, paying_users=2, total_revenue_jpy=12700.0, arppu_jpy=6350.0, total_stage_clear_count=1, total_stage_fail_count=1, total_cs_ticket_count=3; high_risk_cs_rows: user_id=U002, platform=Android, country=JP, lifetime_value_jpy=0.0, total_stage_fail_count=1, last_failed_stage_id=STG_08, open_ticket_count=1, latest_open_ticket_category=bug_report, churn_risk_level=High; drilldown rows: stage_fail STG_08 Android JP high_risk_players=1 open_tickets=1 ltv_at_risk_jpy=0.0; ticket_category bug_report Android JP high_risk_players=1 open_tickets=1 ltv_at_risk_jpy=0.0
+
+A single High-risk player (U002, Android/JP) experienced a forced app termination at STG_08, resulting in a stage fail ratio of 1.00 and a High-risk open-ticket backlog of 33.3% (1/3 DAU), far exceeding the 10% warning threshold. The crash timestamp matches the last active timestamp, indicating immediate churn after the bug. Operational guidance: prioritize QA reproduction of STG_08 on Android, apply the P1 CS SLA (6h response, 24h resolution) with compensation per SOP, and verify the player's purchase claim to potentially escalate to P0 VIP handling. Monitor other platforms for similar crash patterns given the small sample size.
