@@ -12,7 +12,7 @@ with source as (
         amount,
         currency,
         paid_at_utc
-    from {{ ref('raw_payments') }}
+    from {{ source('raw_game_ops', 'raw_payments') }}
 ),
 
 standardized as (

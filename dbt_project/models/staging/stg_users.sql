@@ -12,7 +12,7 @@ with source as (
         country,
         is_test_account,
         created_at_utc
-    from {{ ref('raw_users') }}
+    from {{ source('raw_game_ops', 'raw_users') }}
 ),
 
 cleaned as (

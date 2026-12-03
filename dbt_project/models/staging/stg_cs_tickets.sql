@@ -12,7 +12,7 @@ with source as (
         status,
         message,
         created_at_utc
-    from {{ ref('raw_cs_tickets') }}
+    from {{ source('raw_game_ops', 'raw_cs_tickets') }}
 ),
 
 standardized as (

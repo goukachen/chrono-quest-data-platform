@@ -12,7 +12,7 @@ with source as (
         stage_id,
         duration_sec,
         event_timestamp_utc
-    from {{ ref('raw_events') }}
+    from {{ source('raw_game_ops', 'raw_events') }}
 ),
 
 deduplicated as (
