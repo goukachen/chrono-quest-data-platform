@@ -24,3 +24,8 @@ output "ai_agent_reader_service_account_email" {
   description = "Email of the ai-agent-reader service account."
   value       = google_service_account.ai_agent_reader.email
 }
+
+output "dbt_runner_wif_member" {
+  description = "Workload Identity Federation principalSet bound to dbt-runner when github_repository is configured."
+  value       = length(google_service_account_iam_member.dbt_runner_wif_user) > 0 ? google_service_account_iam_member.dbt_runner_wif_user[0].member : null
+}

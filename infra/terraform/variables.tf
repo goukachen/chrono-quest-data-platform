@@ -71,3 +71,26 @@ variable "enable_apis" {
   default     = true
   description = "Whether Terraform should enable required GCP APIs (BigQuery, Cloud Storage, IAM)."
 }
+
+variable "wif_pool_id" {
+  type        = string
+  default     = "github-pool"
+  description = "Existing GCP Workload Identity Pool ID used for GitHub Actions OIDC authentication."
+
+  validation {
+    condition     = length(trimspace(var.wif_pool_id)) > 0
+    error_message = "wif_pool_id must be a non-empty string."
+  }
+}
+
+variable "github_repository" {
+  type        = string
+  default     = null
+  nullable    = true
+  description = "Optional GitHub repository allowed to impersonate dbt-runner via Workload Identity Federation in 'owner/repo' format (supply via TF_VAR_github_repository or local .tfvars; never hardcode)."
+
+  validation {
+    condition     = var.github_repository == null || trimspace(var.github_repository) == "" || can(regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", trimspace(var.github_repository)))
+    error_message = "github_repository must be in 'owner/repo' format when provided."
+  }
+}

@@ -4,6 +4,7 @@ description: 审查功能分支 git diff（边界条件、异常处理、安全�
 subagent: true
 mainAgent: false
 model: pro
+tools: [read_file, run_command, manage_task]
 ---
 
 # 审阅与本地提交子代理（Reviewer）
