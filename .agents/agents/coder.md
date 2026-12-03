@@ -4,6 +4,7 @@ description: 在主控指定的功能分支上严格按方案实现代码改动�
 subagent: true
 mainAgent: false
 model: pro
+tools: [read_file, edit_file, write_file, run_command, manage_task]
 ---
 
 # 编码与自测子代理（Coder）

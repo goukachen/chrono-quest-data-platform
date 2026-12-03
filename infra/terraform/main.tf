@@ -42,6 +42,8 @@ locals {
     "roles/bigquery.jobUser",
     "roles/bigquery.readSessionUser",
   ])
+
+  enable_github_wif = var.github_repository != null && trimspace(var.github_repository) != ""
 }
 
 # ------------------------------------------------------------------------------
@@ -110,7 +112,7 @@ resource "google_storage_bucket" "raw_data_lake" {
 }
 
 # ------------------------------------------------------------------------------
-# BigQuery Layered Datasets (raw_game_ops, staging, analytics_marts)
+# BigQuery Layered Datasets (raw_game_ops, raw_market, staging, analytics_marts)
 # ------------------------------------------------------------------------------
 resource "google_bigquery_dataset" "datasets" {
   for_each = local.bigquery_datasets
@@ -173,6 +175,20 @@ resource "google_storage_bucket_iam_member" "dbt_runner_gcs_viewer" {
   bucket = google_storage_bucket.raw_data_lake.name
   role   = "roles/storage.objectViewer"
   member = "serviceAccount:${google_service_account.dbt_runner.email}"
+}
+
+data "google_project" "current" {
+  count = local.enable_github_wif ? 1 : 0
+
+  project_id = var.project_id
+}
+
+resource "google_service_account_iam_member" "dbt_runner_wif_user" {
+  count = local.enable_github_wif ? 1 : 0
+
+  service_account_id = google_service_account.dbt_runner.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/projects/${data.google_project.current[0].number}/locations/global/workloadIdentityPools/${trimspace(var.wif_pool_id)}/attribute.repository/${trimspace(var.github_repository)}"
 }
 
 # ------------------------------------------------------------------------------
