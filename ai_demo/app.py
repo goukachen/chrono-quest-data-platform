@@ -15,6 +15,10 @@ _APP_DIR = Path(__file__).resolve().parent
 if str(_APP_DIR) not in sys.path:
     sys.path.insert(0, str(_APP_DIR))
 
+from react_liveops_agent import (  # noqa: E402
+    SecurityViolationError,
+    run_react_agent,
+)
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
     DEEPSEEK_MODEL,
@@ -38,6 +42,10 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+MODE_REACT = "自律型 ReAct エージェント (多段階推論・自己修復)"
+MODE_FAST = "高速ワークフロー (単発 Text-to-SQL)"
+AGENT_MODES: tuple[str, ...] = (MODE_REACT, MODE_FAST)
 
 PRESET_QUESTIONS: tuple[tuple[str, str], ...] = (
     (
@@ -95,10 +103,16 @@ def _render_model_status(results: list[LLMResult]) -> None:
     )
 
 
-def _render_sidebar() -> str:
-    """Render provider controls, guardrail status, and one-click preset questions."""
+def _render_sidebar() -> tuple[str, str]:
+    """Render mode & provider controls, guardrails, and preset demo questions."""
     with st.sidebar:
         st.header("Configuration")
+
+        selected_mode = st.radio(
+            "Execution Mode",
+            options=list(AGENT_MODES),
+            index=0,
+        )
 
         default_provider = _resolve_default_provider()
         default_index = SUPPORTED_LLM_PROVIDERS.index(default_provider)
@@ -124,7 +138,7 @@ def _render_sidebar() -> str:
 
         if selected_provider == "gemini":
             fallback_status = (
-                f"Enabled ({DEEPSEEK_MODEL} on 503/429)"
+                f"Enabled ({DEEPSEEK_MODEL} on 503/429/timeout)"
                 if has_deepseek_key
                 else "Disabled (set DEEPSEEK_API_KEY)"
             )
@@ -135,8 +149,9 @@ def _render_sidebar() -> str:
             f"""
 - **Read-Only Gate:** `ON` (`SELECT` / `WITH` only, no `SELECT *`)
 - **Allowed Dataset:** `{ALLOWED_DATASET}`
-- **Max Bytes Billed:** `{MAX_BYTES_BILLED // (1024 * 1024)} MB`
-- **503/429 Fallback:** `{fallback_status}`
+- **Max Bytes Billed:** `{MAX_BYTES_BILLED // (1024 * 1024)} MB` (cumulative)
+- **Timeout Guardrail:** `20s / step`, `45s total`
+- **Fallback:** `{fallback_status}`
 - **GCP_PROJECT_ID:** `{"Configured" if has_project else "Missing"}`
 - **GEMINI_API_KEY:** `{"Configured" if has_gemini_key else "Missing"}`
 - **DEEPSEEK_API_KEY:** `{"Configured" if has_deepseek_key else "Missing"}`
@@ -153,7 +168,7 @@ def _render_sidebar() -> str:
                 args=(preset_text,),
             )
 
-    return selected_provider
+    return selected_provider, selected_mode
 
 
 def _validate_runtime_env(selected_provider: str) -> tuple[str, str] | None:
@@ -271,9 +286,54 @@ def _render_query_results(
     st.dataframe(df, use_container_width=True)
 
 
+def _execute_react_pipeline(
+    question: str,
+    selected_provider: str,
+    project_id: str,
+    bq_location: str,
+) -> None:
+    """Run the bounded multi-step ReAct agent and render minimal output."""
+    with st.spinner("自律型 ReAct エージェントが推論・データ検証を実行中..."):
+        try:
+            bq_client = get_bq_client(project_id, bq_location)
+            result = run_react_agent(
+                question=question,
+                provider=selected_provider,
+                bq_client=bq_client,
+                project_id=project_id,
+                bq_location=bq_location,
+            )
+        except SecurityViolationError as exc:
+            st.error(f"Blocked by Read-Only Guardrail (Hard Halt): {exc}")
+            return
+        except Exception as exc:
+            st.error(f"ReAct Agent Error: {exc}")
+            return
+
+    st.markdown(result["answer"])
+
+    with st.expander("エージェント思考・ツール実行ログ", expanded=False):
+        if result.get("fallback_triggered"):
+            st.warning(
+                "Gemini API unavailable or timed out during reasoning. "
+                f"Continued from checkpoint with **{result['model_used']}**."
+            )
+        trace = result.get("tool_trace") or []
+        st.info(
+            f"**Responding Model:** `{result['model_used']}` | "
+            f"**Tool Calls:** `{len(trace)}` | "
+            f"**Cumulative Billed:** `{result.get('bytes_billed_total', 0):,}` bytes | "
+            f"**Elapsed:** `{result.get('elapsed_seconds', 0)}s`"
+        )
+        if trace:
+            st.dataframe(pd.DataFrame(trace), use_container_width=True)
+        else:
+            st.caption("No external tool calls were required for this response.")
+
+
 def main() -> None:
     """Render the Streamlit Chrono Quest AI Data Analytics Demo page."""
-    selected_provider = _render_sidebar()
+    selected_provider, selected_mode = _render_sidebar()
 
     st.title("Chrono Quest - AI Data Analytics Demo")
     st.caption(
@@ -308,7 +368,10 @@ def main() -> None:
         return
 
     project_id, bq_location = env_config
-    _execute_pipeline(clean_question, selected_provider, project_id, bq_location)
+    if selected_mode == MODE_REACT:
+        _execute_react_pipeline(clean_question, selected_provider, project_id, bq_location)
+    else:
+        _execute_pipeline(clean_question, selected_provider, project_id, bq_location)
 
 
 if __name__ == "__main__":

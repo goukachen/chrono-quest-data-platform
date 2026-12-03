@@ -133,3 +133,40 @@ models:
         description: "Ticket creation timestamp converted to Asia/Tokyo (JST) DATETIME."
         tests:
           - not_null
+
+  - name: stg_jp_appstore_ranking
+    description: "Deduplicated daily Japan App Store Top 20 Grossing Games view with ingested_at_utc converted to JST and deterministic surrogate key."
+    columns:
+      - name: ranking_record_id
+        description: "Deterministic surrogate primary key formatted as '<ranking_date_jst>_<app_id>'."
+        tests:
+          - unique
+          - not_null
+      - name: ranking_date_jst
+        description: "Snapshot ranking date in Japan Standard Time (Asia/Tokyo, DATE)."
+        tests:
+          - not_null
+      - name: rank
+        description: "App Store Top Grossing Games chart rank (1 to 20)."
+        tests:
+          - not_null
+      - name: app_id
+        description: "Apple App Store numeric application identifier (im:id)."
+        tests:
+          - not_null
+      - name: app_name
+        description: "Game title on the Japan App Store."
+        tests:
+          - not_null
+      - name: publisher
+        description: "Game publisher or developer name."
+        tests:
+          - not_null
+      - name: category
+        description: "App Store genre or sub-category label."
+        tests:
+          - not_null
+      - name: ingested_at_jst
+        description: "Ingestion timestamp converted to Asia/Tokyo (JST) DATETIME."
+        tests:
+          - not_null

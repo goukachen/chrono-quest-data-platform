@@ -47,7 +47,12 @@ AUTO_INSIGHTS_LOG_PATH = (
 )
 KB_PR_BODY_PATH = REPORTS_DIR / "kb_pr_body.md"
 KB_CONFIDENCE_THRESHOLD = 0.8
-VALID_KB_CATEGORIES = ("anomaly_postmortem", "kpi_pattern", "vip_risk")
+VALID_KB_CATEGORIES = (
+    "anomaly_postmortem",
+    "kpi_pattern",
+    "vip_risk",
+    "market_trend",
+)
 
 
 @dataclass(frozen=True)
@@ -99,6 +104,125 @@ def fetch_baseline_data(
     kpi_rows, _, kpi_billed = run_safe_query(bq_client, kpi_sql)
     cs_rows, _, cs_billed = run_safe_query(bq_client, cs_sql)
     return kpi_rows, cs_rows, kpi_billed + cs_billed
+
+
+def fetch_latest_market_ranking(
+    bq_client: bigquery.Client,
+    project_id: str,
+    market_ingest_status: str = "",
+) -> dict[str, Any]:
+    """Pull latest BigQuery App Store market mart with cold-start & RSS fallback."""
+    status_norm = market_ingest_status.strip().lower()
+    if status_norm in {"failure", "timed_out"}:
+        warning = (
+            f"外部榜单入库异常（MARKET_INGEST_STATUS={status_norm}），"
+            "已降级为实时 RSS 并跳过历史对比。"
+        )
+        print(f"[Step A Market Warning] {warning}", file=sys.stderr)
+        return {
+            "source": "rss_fallback",
+            "ingest_status": status_norm,
+            "ingest_warning": warning,
+            "has_prev_day_baseline": False,
+            "latest_ranking_date_jst": None,
+            "total_rows": 0,
+            "top10": [],
+            "new_entries": [],
+            "big_movers": [],
+            "top5_movers": [],
+            "cold_start_note": "",
+            "fallback_rss_markdown": fetch_jp_appstore_top_grossing_games(),
+            "bytes_billed": 0,
+        }
+
+    market_sql_raw = (
+        "SELECT ranking_date_jst, prev_ranking_date_jst, has_prev_day_baseline, "
+        "rank, app_id, app_name, publisher, category, prev_day_rank, rank_delta, "
+        "is_new_entry, is_top5_mover "
+        f"FROM `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking` "
+        "WHERE ranking_date_jst = ("
+        f"  SELECT MAX(ranking_date_jst) "
+        f"  FROM `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`"
+        ") "
+        "ORDER BY rank ASC "
+        "LIMIT 20"
+    )
+    try:
+        market_sql = validate_read_only_sql(market_sql_raw, project_id)
+        rows, _, bytes_billed = run_safe_query(bq_client, market_sql)
+    except Exception as exc:
+        warning = f"外部榜单 Mart 查询失败（{exc}），已降级为实时 RSS 并跳过历史对比。"
+        print(f"[Step A Market Warning] {warning}", file=sys.stderr)
+        return {
+            "source": "rss_fallback",
+            "ingest_status": status_norm or "query_error",
+            "ingest_warning": warning,
+            "has_prev_day_baseline": False,
+            "latest_ranking_date_jst": None,
+            "total_rows": 0,
+            "top10": [],
+            "new_entries": [],
+            "big_movers": [],
+            "top5_movers": [],
+            "cold_start_note": "",
+            "fallback_rss_markdown": fetch_jp_appstore_top_grossing_games(),
+            "bytes_billed": 0,
+        }
+
+    if not rows:
+        warning = "外部榜单 Mart 暂无历史数据，已降级为实时 RSS 并跳过历史对比。"
+        print(f"[Step A Market Warning] {warning}", file=sys.stderr)
+        return {
+            "source": "rss_fallback",
+            "ingest_status": status_norm or "empty_mart",
+            "ingest_warning": warning,
+            "has_prev_day_baseline": False,
+            "latest_ranking_date_jst": None,
+            "total_rows": 0,
+            "top10": [],
+            "new_entries": [],
+            "big_movers": [],
+            "top5_movers": [],
+            "cold_start_note": "",
+            "fallback_rss_markdown": fetch_jp_appstore_top_grossing_games(),
+            "bytes_billed": bytes_billed,
+        }
+
+    has_baseline = bool(rows[0].get("has_prev_day_baseline"))
+    latest_date = rows[0].get("ranking_date_jst")
+    top10 = rows[:10]
+    if has_baseline:
+        new_entries = [r for r in rows if r.get("is_new_entry") is True]
+        big_movers = [
+            r for r in rows if r.get("rank_delta") is not None and int(r["rank_delta"]) >= 3
+        ]
+        top5_movers = [r for r in rows if r.get("is_top5_mover") is True]
+        cold_start_note = ""
+    else:
+        new_entries = []
+        big_movers = []
+        top5_movers = []
+        cold_start_note = (
+            "Cold-start notice: fewer than 2 snapshot dates exist in fct_jp_appstore_daily_ranking "
+            "(has_prev_day_baseline=false). Present today's Top 20 snapshot only and suppress "
+            "new-entry / rank-surge anomaly alerts."
+        )
+
+    return {
+        "source": "bigquery_mart",
+        "ingest_status": status_norm or "success",
+        "ingest_warning": "",
+        "has_prev_day_baseline": has_baseline,
+        "latest_ranking_date_jst": latest_date,
+        "total_rows": len(rows),
+        "top10": top10,
+        "new_entries": new_entries,
+        "big_movers": big_movers,
+        "top5_movers": top5_movers,
+        "cold_start_note": cold_start_note,
+        "fallback_rss_markdown": "",
+        "bytes_billed": bytes_billed,
+    }
 
 
 def parse_drilldown_decision(raw_text: str) -> dict[str, Any]:
@@ -239,13 +363,40 @@ def generate_daily_report(
     high_risk_rows: list[dict[str, Any]],
     drilldown: DrilldownResult,
     freshness: dict[str, Any] | None = None,
+    market_context: dict[str, Any] | None = None,
 ) -> LLMResult:
     """Step C: Synthesize KPIs, drill-down, market ranking, and SOPs into a daily report."""
     knowledge_base_md = load_knowledge_base()
-    appstore_ranking_md = fetch_jp_appstore_top_grossing_games()
     kpi_json = _mask_json_for_llm(kpi_rows)
     high_risk_json = _mask_json_for_llm(high_risk_rows)
     drilldown_rows_json = _mask_json_for_llm(list(drilldown.rows))
+
+    if market_context and market_context.get("source") == "bigquery_mart":
+        market_payload = {
+            "latest_ranking_date_jst": market_context.get("latest_ranking_date_jst"),
+            "has_prev_day_baseline": market_context.get("has_prev_day_baseline"),
+            "cold_start_note": market_context.get("cold_start_note"),
+            "top10": market_context.get("top10", []),
+            "new_entries": market_context.get("new_entries", []),
+            "big_movers_rank_delta_ge_3": market_context.get("big_movers", []),
+            "top5_movers": market_context.get("top5_movers", []),
+        }
+        market_section = (
+            "### Historical Market Context (BigQuery fct_jp_appstore_daily_ranking)\n"
+            + _mask_json_for_llm(market_payload)
+        )
+    elif market_context:
+        warning_line = market_context.get("ingest_warning", "")
+        rss_md = market_context.get("fallback_rss_markdown") or fetch_jp_appstore_top_grossing_games()
+        market_section = (
+            "### Real-Time Market Context (RSS Fallback — Historical Comparison Skipped)\n"
+            f"- Notice: {warning_line}\n\n{rss_md}"
+        )
+    else:
+        market_section = (
+            "### Real-Time Market Context (Apple App Store JP)\n"
+            + fetch_jp_appstore_top_grossing_games()
+        )
 
     drilldown_section = (
         f"- Triggered: {drilldown.needs_drilldown} (Executed: {drilldown.executed})\n"
@@ -271,7 +422,7 @@ Write today's Daily LiveOps Inspection Report ({report_date_jst}, generated {gen
 1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue (JPY), ARPPU, stage fail ratio, and High-risk open ticket pressure based strictly on the BigQuery data.
 2. **異常検知・深掘り分析 (Autonomous Drill-Down Findings)**: Explain key fluctuations and incorporate Step B drill-down findings (if no drill-down was needed or it was skipped, note that briefly).
 3. **VIP・高離脱リスクCS対応アクション (`cs_vip_retention_sop.md` 準拠)**: List concrete actions for High-risk open tickets (referencing `user_id` only, NEVER PII), explicitly citing the internal `cs_vip_retention_sop.md` SLAs (e.g., VIP >= 10,000 JPY within 2 hours) and compensation caps (300–1,000 Free Chrono Stones).
-4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against `game_ops_benchmarks.md`, today's Japan App Store Top Grossing Games ranking, historical lessons from `event_postmortem_limited_gacha.md` (48h front-loaded revenue, Day-4 -18% DAU lull, 3,000 JPY SSR Lucky Bag), and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md` (ARPPU >= 5,000 JPY target, rerun & IP collab plans).
+4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against `game_ops_benchmarks.md`, the Japan App Store Top Grossing Games data below (highlighting Top 10, new entries, and rank surges >= +3 ONLY when `has_prev_day_baseline=true`; if cold-start or RSS fallback, explicitly state the Top 20 snapshot or fallback notice without inventing rank deltas), historical lessons from `event_postmortem_limited_gacha.md`, and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md`.
 
 Do not invent numbers not present in the BigQuery results, internal documents, or App Store ranking.{freshness_note}
 
@@ -287,8 +438,7 @@ Do not invent numbers not present in the BigQuery results, internal documents, o
 ### Internal Knowledge Base & Operational Benchmarks
 {knowledge_base_md}
 
-### Real-Time Market Context (Apple App Store JP)
-{appstore_ranking_md}
+{market_section}
 """.strip()
 
     return call_llm_with_meta(prompt, temperature=0.2)
@@ -392,34 +542,42 @@ def extract_kb_insight(
     kpi_data: str,
     drilldown_data: str,
     daily_report: str,
+    market_data: str = "",
+    has_market_baseline: bool = False,
 ) -> dict[str, Any]:
     """Ask LLM whether today's data reveals a verifiable, reusable LiveOps insight."""
     masked_kpi, _ = mask_pii_data(kpi_data)
     masked_drilldown, _ = mask_pii_data(drilldown_data)
+    masked_market, _ = mask_pii_data(market_data)
     masked_report, _ = mask_pii_data(daily_report)
 
     prompt = f"""You are a rigorous Knowledge Governance Analyst for Chrono Quest LiveOps.
-Review today's BigQuery KPI data, autonomous drill-down output, and generated daily report to determine if a genuinely new, reusable business pattern or anomaly postmortem should be proposed for the internal knowledge base (`auto_insights_log.md`).
+Review today's BigQuery KPI data, autonomous drill-down output, external JP App Store market ranking data, and generated daily report to determine if a genuinely new, reusable business pattern, anomaly postmortem, or market trend should be proposed for the internal knowledge base (`auto_insights_log.md`).
 
-### Strict Rules
+### Strict Anti-Hallucination Rules
 1. Output ONLY a single raw JSON object with this exact schema:
 {{
   "should_update_kb": true,
   "confidence": 0.85,
-  "title": "Concise anomaly or postmortem title",
-  "category": "anomaly_postmortem | kpi_pattern | vip_risk",
+  "title": "Concise anomaly, KPI, VIP, or market trend title",
+  "category": "anomaly_postmortem | kpi_pattern | vip_risk | market_trend",
   "evidence_metrics": "Exact verifiable BigQuery metrics cited from the input",
   "insight_markdown": "Concise, objective 2-4 sentence conclusion and future operational guidance"
 }}
-2. If today's metrics are completely normal/steady with no notable anomaly, or if data freshness is CRITICAL/empty, you MUST return `"should_update_kb": false` (confidence `0.0`). NEVER force or fabricate an insight just to update the knowledge base.
-3. `evidence_metrics` MUST contain exact, verifiable numbers observed in the BigQuery data below.
-4. NEVER include any PII (emails, phone numbers, IPs, usernames). Reference `user_id` only if needed.
+2. `insight_markdown` MUST NOT reference ANY field name, metric value, or timestamp that does not explicitly appear in `evidence_metrics`.
+3. Internal KPI / VIP sample-size gate: if internal DAU in `fct_daily_kpi_summary` is `< 10` (small demo sample) and no major internal incident exists, do NOT propose an internal `anomaly_postmortem` / `kpi_pattern` / `vip_risk` KB update (`"should_update_kb": false`).
+4. External `market_trend` insights: real Apple JP App Store ranking shifts (e.g., multiple core RPG competitors surging `rank_delta >= 3`, or a new title parachuting into Top 5 increasing UA competition) are NOT restricted by internal DAU sample size — ONLY propose `market_trend` when `has_market_baseline` is `true` (`{str(has_market_baseline).lower()}`). If `has_market_baseline` is `false`, NEVER propose `market_trend`.
+5. If today's metrics and market ranking are steady/unremarkable, or freshness is CRITICAL, return `"should_update_kb": false` (`confidence: 0.0`). NEVER force or fabricate an update.
+6. NEVER include any PII (emails, phone numbers, IPs, usernames). Reference `user_id` only if needed.
 
 ### BigQuery Baseline KPIs & CS Data
 {masked_kpi}
 
 ### Autonomous Drill-Down Data
 {masked_drilldown}
+
+### External JP App Store Market Data (has_market_baseline={str(has_market_baseline).lower()})
+{masked_market or "No market history available."}
 
 ### Generated Daily Report
 {masked_report}
@@ -449,6 +607,7 @@ def propose_kb_update(
     report_date_jst: str,
     log_path: Path | None = None,
     pr_body_path: Path | None = None,
+    has_market_baseline: bool = True,
 ) -> bool:
     """Apply deterministic anti-pollution gates and stage a PR proposal for auto_insights_log.md."""
     if insight.get("should_update_kb") is not True:
@@ -471,6 +630,13 @@ def propose_kb_update(
     category = str(insight.get("category", "")).strip()
     if category not in VALID_KB_CATEGORIES:
         print(f"[Step D] Invalid category '{category}'; skipping KB update.")
+        return False
+
+    if category == "market_trend" and not has_market_baseline:
+        print(
+            "[Step D] Market baseline unavailable (cold-start or ingest failure); "
+            "blocking market_trend KB update."
+        )
         return False
 
     raw_title = str(insight.get("title", "")).strip() or "Daily LiveOps Insight"
@@ -608,11 +774,18 @@ def main() -> None:
 
     schema_yml = load_dbt_metadata()
 
-    print("[Step A] Pulling recent KPIs and High-risk open CS tickets...")
+    print("[Step A] Pulling recent KPIs, High-risk CS tickets, and JP App Store market mart...")
     kpi_rows, high_risk_rows, step_a_billed = fetch_baseline_data(bq_client, project_id)
+    market_ingest_status = os.environ.get("MARKET_INGEST_STATUS", "").strip().lower()
+    market_context = fetch_latest_market_ranking(
+        bq_client,
+        project_id,
+        market_ingest_status=market_ingest_status,
+    )
     print(
         f"[Step A] KPI rows: {len(kpi_rows)} | High-risk CS rows: {len(high_risk_rows)} | "
-        f"Bytes billed: {step_a_billed:,}"
+        f"Market source: {market_context['source']} (baseline={market_context['has_prev_day_baseline']}) | "
+        f"Bytes billed: {step_a_billed + int(market_context.get('bytes_billed', 0)):,}"
     )
 
     print("[Step B] Evaluating anomaly drill-down need...")
@@ -638,6 +811,7 @@ def main() -> None:
         high_risk_rows=high_risk_rows,
         drilldown=drilldown,
         freshness=freshness,
+        market_context=market_context,
     )
     report_path = save_report(
         report_date_jst=report_date_jst,
@@ -675,12 +849,32 @@ def main() -> None:
         ensure_ascii=False,
         indent=2,
     )
+    market_payload = json.dumps(
+        {
+            "source": market_context.get("source"),
+            "has_prev_day_baseline": market_context.get("has_prev_day_baseline"),
+            "latest_ranking_date_jst": market_context.get("latest_ranking_date_jst"),
+            "top10": market_context.get("top10", []),
+            "new_entries": market_context.get("new_entries", []),
+            "big_movers": market_context.get("big_movers", []),
+            "top5_movers": market_context.get("top5_movers", []),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    has_market_baseline = bool(market_context.get("has_prev_day_baseline", False))
     insight = extract_kb_insight(
         kpi_data=baseline_payload,
         drilldown_data=drilldown_payload,
         daily_report=report_result.text,
+        market_data=market_payload,
+        has_market_baseline=has_market_baseline,
     )
-    propose_kb_update(insight=insight, report_date_jst=report_date_jst)
+    propose_kb_update(
+        insight=insight,
+        report_date_jst=report_date_jst,
+        has_market_baseline=has_market_baseline,
+    )
 
 
 if __name__ == "__main__":

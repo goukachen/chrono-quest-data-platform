@@ -1,0 +1,25 @@
+version: 2
+
+sources:
+  - name: raw_market
+    description: "External mobile market intelligence datasets ingested by scheduled pipelines (strictly isolated from internal game_ops PII)."
+    schema: raw_market
+    tables:
+      - name: jp_appstore_daily_ranking
+        description: "Daily snapshots of the Japan App Store Top 20 Grossing Games RSS feed (genre=6014), partitioned by ranking_date_jst."
+        columns:
+          - name: ranking_date_jst
+            tests:
+              - not_null
+          - name: rank
+            tests:
+              - not_null
+          - name: app_id
+            tests:
+              - not_null
+          - name: app_name
+            tests:
+              - not_null
+          - name: ingested_at_utc
+            tests:
+              - not_null

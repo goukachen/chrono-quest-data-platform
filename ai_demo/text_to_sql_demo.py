@@ -419,6 +419,7 @@ Convert the user's operations question into a single read-only BigQuery Standard
 3. ONLY query tables inside `{project_id}.{ALLOWED_DATASET}` using fully-qualified backticked names:
    - `{project_id}.{ALLOWED_DATASET}.fct_daily_kpi_summary`
    - `{project_id}.{ALLOWED_DATASET}.mart_ai_player_churn_context`
+   - `{project_id}.{ALLOWED_DATASET}.fct_jp_appstore_daily_ranking`
 4. NEVER use `SELECT *` or `table.*`. Always list explicit column names (`COUNT(*)` is allowed).
 5. Respect the JST (`Asia/Tokyo`) date/timestamp semantics, currency conversion rules (1 USD = 150 JPY), and business definitions in the schema metadata below.
 6. Never query or expose PII; only `user_id` is available and permitted.

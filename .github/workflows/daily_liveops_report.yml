@@ -6,15 +6,14 @@ on:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
-  id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
-
 jobs:
-  generate-daily-report:
-    name: Run Daily LiveOps Inspection Agent
+  # Job 1：外部日本 App Store 畅销榜幂等采集 + dbt 建模与测试（专用写入 SA: dbt-runner）
+  ingest-and-transform-market:
+    name: Ingest & Transform JP Market Ranking
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,12 +23,63 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
+      - name: Install ingestion & dbt dependencies
+        run: pip install --no-cache-dir google-cloud-bigquery dbt-bigquery
+
+      # 使用最小权限写入账号 (dbt-runner) 进行 OIDC 无密钥认证
+      - name: Authenticate to Google Cloud (Writer SA)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_WRITER_SERVICE_ACCOUNT }}
+
+      - name: Ingest JP App Store Top 20 Ranking
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: python scripts/ingest_jp_appstore_ranking.py
+
+      - name: Run dbt market models
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          dbt run \
+            --profiles-dir dbt_project/ci_profiles \
+            --project-dir dbt_project \
+            --select +fct_jp_appstore_daily_ranking
+
+      - name: Test dbt market models
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          dbt test \
+            --profiles-dir dbt_project/ci_profiles \
+            --project-dir dbt_project \
+            --select fct_jp_appstore_daily_ranking
+
+  # Job 2：每日运营巡检与 HITL 知识库提案（绝对只读 SA: ai-agent-reader，即使 Job 1 失败也继续运行）
+  daily-liveops-report:
+    name: Run Daily LiveOps Inspection Agent
+    needs: ingest-and-transform-market
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write  # 允许 Workload Identity Federation 无密钥认证 GCP
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install AI demo dependencies
         run: pip install --no-cache-dir -r ai_demo/requirements.txt
 
-      # 标准 GCP 无密钥认证配置（通过 Workload Identity Federation 绑定最小权限 ai-agent-reader SA）
-      # 需在 GitHub Repository Secrets 中配置 GCP_WIF_PROVIDER 与 GCP_SERVICE_ACCOUNT
-      - name: Authenticate to Google Cloud
+      # 使用绝对只读账号 (ai-agent-reader) 进行 OIDC 无密钥认证
+      - name: Authenticate to Google Cloud (Reader SA)
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
@@ -41,6 +91,7 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || 'gemini' }}
+          MARKET_INGEST_STATUS: ${{ needs.ingest-and-transform-market.result }}
         run: python ai_demo/daily_report_agent.py
 
       - name: Upload Daily Report Artifact
@@ -52,36 +103,28 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Propose Knowledge Base Update PR (Human-in-the-Loop)
+      - name: Check Knowledge Base Proposal
+        id: check_kb
         if: success()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           KB_LOG="ai_demo/knowledge_base/internal_docs/auto_insights_log.md"
           PR_BODY="reports/kb_pr_body.md"
-          if git diff --quiet -- "$KB_LOG" || [ ! -f "$PR_BODY" ]; then
-            echo "No knowledge base insight update proposed today."
-            exit 0
-          fi
-
-          JST_DATE="$(TZ=Asia/Tokyo date +%Y-%m-%d)"
-          BRANCH_NAME="chore/kb-auto-insight-${JST_DATE}"
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git checkout -b "$BRANCH_NAME"
-          git add "$KB_LOG"
-          git commit -m "docs(kb): propose LiveOps insight for ${JST_DATE}"
-          git push --force-with-lease origin "$BRANCH_NAME"
-
-          EXISTING_PR=$(gh pr list --head "$BRANCH_NAME" --state open --json number --jq '.[0].number')
-          if [ -n "$EXISTING_PR" ]; then
-            echo "Open PR #${EXISTING_PR} already exists for ${BRANCH_NAME}; updated branch."
+          if ! git diff --quiet -- "$KB_LOG" && [ -f "$PR_BODY" ]; then
+            echo "has_kb_update=true" >> "$GITHUB_OUTPUT"
+            echo "jst_date=$(TZ=Asia/Tokyo date +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
           else
-            gh pr create \
-              --base main \
-              --head "$BRANCH_NAME" \
-              --title "docs(kb): LiveOps Agent 知识库自动更新提案 (${JST_DATE})" \
-              --body-file "$PR_BODY"
+            echo "has_kb_update=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Create Knowledge Base Update PR (Human-in-the-Loop)
+        if: steps.check_kb.outputs.has_kb_update == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: chore/kb-auto-insights
+          base: main
+          add-paths: ai_demo/knowledge_base/internal_docs/auto_insights_log.md
+          commit-message: "docs(kb): propose LiveOps insight (${{ steps.check_kb.outputs.jst_date }})"
+          title: "docs(kb): LiveOps Agent 知识库自动更新提案 (${{ steps.check_kb.outputs.jst_date }})"
+          body-path: reports/kb_pr_body.md
+          delete-branch: true

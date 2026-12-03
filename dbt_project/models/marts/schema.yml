@@ -153,3 +153,88 @@ models:
           [EN] Structured natural-language context summary built with CONCAT. Combines player attributes, churn risk tier, LTV, stage failures, and open CS details into a non-null string ready for RAG retrieval and LLM prompting.
         tests:
           - not_null
+
+  - name: fct_jp_appstore_daily_ranking
+    description: >
+      [JA] Apple 日本App Store ゲームセールスランキング（Top 20・genre=6014）の日次時系列ファクトテーブル。単純なLAGではなく「直近の前回集計日」をLEFT JOINで厳密照合し、圏外からの返り咲き・新規ランクイン（is_new_entry）および急上昇（rank_delta / is_top5_mover）を算出します。初回日（比較ベースラインなし）は誤報防止のため has_prev_day_baseline=false とし、新規・急上昇フラグをすべて FALSE に抑止します。
+      [EN] Daily time-series fact table for the Japan App Store Top 20 Grossing Games (genre=6014). Joins strictly against the previous available ranking snapshot date via (app_id, prev_ranking_date_jst) rather than cross-gap LAG(rank) so re-entries from outside Top 20 are accurately flagged as is_new_entry=TRUE. Includes cold-start protection (has_prev_day_baseline=FALSE suppresses anomaly flags when fewer than 2 snapshot dates exist).
+    columns:
+      - name: ranking_record_id
+        description: >
+          [JA] 決定論的サロゲート主キー（'<ranking_date_jst>_<app_id>' 形式）。日次×アプリ粒度の重複を防止します。
+          [EN] Deterministic surrogate primary key formatted as '<ranking_date_jst>_<app_id>', uniquely identifying each daily chart entry.
+        tests:
+          - unique
+          - not_null
+      - name: ranking_date_jst
+        description: >
+          [JA] ランキング取得日（日本標準時 Asia/Tokyo の DATE 型）。パーティションキー。
+          [EN] Chart snapshot date in Japan Standard Time (Asia/Tokyo, DATE). Serves as the partition key.
+        tests:
+          - not_null
+      - name: prev_ranking_date_jst
+        description: >
+          [JA] 当該日付の直前に存在する前回データ取得日（JST DATE）。初回日（履歴1日のみ）の場合は NULL。
+          [EN] Immediately preceding available snapshot date in JST (DATE). NULL on the initial day when no prior baseline exists.
+      - name: has_prev_day_baseline
+        description: >
+          [JA] 比較対象となる前回取得日が存在するかを示す冷間起動保護フラグ（TRUE/FALSE）。FALSE の場合は is_new_entry と is_top5_mover が強制的に FALSE になります。
+          [EN] Cold-start guard flag indicating whether a prior snapshot date exists (TRUE/FALSE). When FALSE, is_new_entry and is_top5_mover are forced to FALSE to prevent Day-1 false positives.
+        tests:
+          - not_null
+      - name: rank
+        description: >
+          [JA] 日本 App Store ゲームセールスランキング順位（1〜20 の INT64）。
+          [EN] Chart position in the Japan App Store Top 20 Grossing Games (INT64, 1 to 20).
+        tests:
+          - not_null
+      - name: app_id
+        description: >
+          [JA] Apple App Store のアプリ固有ID（im:id）。クラスタリングキーの1つ。
+          [EN] Unique Apple App Store application identifier (im:id). Used as a clustering column.
+        tests:
+          - not_null
+      - name: app_name
+        description: >
+          [JA] タイトル名（日本語 App Store 表示名称）。
+          [EN] Game title as listed on the Japan App Store.
+        tests:
+          - not_null
+      - name: publisher
+        description: >
+          [JA] パブリッシャー / デベロッパー名。
+          [EN] Publisher or developer name.
+        tests:
+          - not_null
+      - name: category
+        description: >
+          [JA] App Store 上のカテゴリ表記（例: ゲーム、ロールプレイング等）。
+          [EN] App Store genre or category label.
+        tests:
+          - not_null
+      - name: prev_day_rank
+        description: >
+          [JA] 前回取得日（prev_ranking_date_jst）における当該アプリの順位。前回 Top 20 圏外または初回日の場合は NULL。
+          [EN] Application rank on prev_ranking_date_jst. NULL if the game was outside Top 20 on that date or if has_prev_day_baseline is FALSE.
+      - name: rank_delta
+        description: >
+          [JA] 前回取得日比の順位変動（prev_day_rank - rank）。正の値は順位上昇、負の値は順位下落、比較不可時は NULL。
+          [EN] Rank change versus prev_ranking_date_jst computed as (prev_day_rank - rank). Positive values indicate rank climb; negative values indicate rank drop; NULL when unavailable.
+      - name: is_new_entry
+        description: >
+          [JA] 前回取得日の Top 20 圏外から新規ランクイン・返り咲きしたかを示すフラグ。has_prev_day_baseline=FALSE の場合は常に FALSE。
+          [EN] Boolean flag indicating whether the game entered or re-entered the Top 20 vs prev_ranking_date_jst. Always FALSE when has_prev_day_baseline is FALSE.
+        tests:
+          - not_null
+      - name: is_top5_mover
+        description: >
+          [JA] 当日 Top 5 入り かつ（前回圏外 または 3ランク以上急上昇）を示す注目競合フラグ。has_prev_day_baseline=FALSE の場合は常に FALSE。
+          [EN] Boolean flag highlighting games in today's Top 5 that either newly entered Top 20 or climbed by 3+ ranks vs prev_ranking_date_jst. Always FALSE when has_prev_day_baseline is FALSE.
+        tests:
+          - not_null
+      - name: ingested_at_jst
+        description: >
+          [JA] 外部 RSS データの取り込み実行日時（JST DATETIME）。
+          [EN] Ingestion timestamp converted to Japan Standard Time (Asia/Tokyo, DATETIME).
+        tests:
+          - not_null

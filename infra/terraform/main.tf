@@ -16,16 +16,25 @@ locals {
       friendly_name = "Chrono Quest Raw Game Ops"
       description   = "Raw landing layer for game telemetry events, payment transactions, and customer support tickets."
       layer         = "raw"
+      data_domain   = "game_ops"
+    }
+    raw_market = {
+      friendly_name = "Chrono Quest Raw External Market"
+      description   = "Raw landing layer for external market intelligence feeds (e.g., Apple JP App Store top grossing games)."
+      layer         = "raw"
+      data_domain   = "external_market"
     }
     staging = {
       friendly_name = "Chrono Quest Staging"
       description   = "1:1 cleaned and standardized models (stg_*): column renaming, JST timezone normalization, test account filtering, and currency conversion."
       layer         = "staging"
+      data_domain   = "game_ops"
     }
     analytics_marts = {
       friendly_name = "Chrono Quest Analytics & AI Marts"
       description   = "Business-ready BI fact tables (fct_*) and PII-free semantic tables (mart_ai_*) for Text-to-SQL and RAG."
       layer         = "marts"
+      data_domain   = "game_ops"
     }
   }
 
@@ -115,7 +124,7 @@ resource "google_bigquery_dataset" "datasets" {
 
   labels = {
     layer       = each.value.layer
-    data_domain = "game_ops"
+    data_domain = each.value.data_domain
   }
 
   depends_on = [google_project_service.required_apis]
@@ -128,7 +137,7 @@ resource "google_service_account" "dbt_runner" {
   account_id   = "dbt-runner"
   project      = var.project_id
   display_name = "Chrono Quest dbt Runner"
-  description  = "Service account for dbt ELT pipelines with read/write access limited to raw_game_ops, staging, and analytics_marts."
+  description  = "Service account for ingestion and dbt ELT pipelines with read/write access limited to raw_game_ops, raw_market, staging, and analytics_marts."
 
   depends_on = [google_project_service.required_apis]
 }
