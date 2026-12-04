@@ -3,3 +3,5 @@ google-genai
 openai
 streamlit
 pandas
+google-cloud-storage
+pypdf
