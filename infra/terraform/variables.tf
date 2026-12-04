@@ -94,3 +94,21 @@ variable "github_repository" {
     error_message = "github_repository must be in 'owner/repo' format when provided."
   }
 }
+
+variable "ai_workspace_bucket_name" {
+  type        = string
+  default     = null
+  nullable    = true
+  description = "Optional globally unique GCS bucket name for AI agent chat sessions and distilled memories. Defaults to '<project_id>-chrono-quest-ai-workspace-<environment>' when null."
+}
+
+variable "ai_workspace_session_retention_days" {
+  type        = number
+  default     = 90
+  description = "Number of days to retain episodic chat session JSON files under chat_sessions/ before lifecycle deletion (durable memories under memory_store/ are never auto-deleted)."
+
+  validation {
+    condition     = var.ai_workspace_session_retention_days >= 7
+    error_message = "ai_workspace_session_retention_days must be at least 7."
+  }
+}
