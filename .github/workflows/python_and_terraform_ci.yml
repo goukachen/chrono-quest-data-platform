@@ -28,7 +28,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install Python test dependencies
-        run: pip install --no-cache-dir -r ai_demo/requirements.txt pytest
+        run: pip install --no-cache-dir -r ai_demo/requirements.txt pytest pyyaml
 
       - name: Compile-check Python modules and tests
         run: python -m py_compile ai_demo/*.py scripts/*.py tests/*.py
