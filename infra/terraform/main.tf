@@ -11,6 +11,12 @@ locals {
     : "${var.project_id}-chrono-quest-raw-${var.environment}"
   )
 
+  ai_workspace_bucket_name = (
+    var.ai_workspace_bucket_name != null && trimspace(var.ai_workspace_bucket_name) != ""
+    ? var.ai_workspace_bucket_name
+    : "${var.project_id}-chrono-quest-ai-workspace-${var.environment}"
+  )
+
   bigquery_datasets = {
     raw_game_ops = {
       friendly_name = "Chrono Quest Raw Game Ops"
@@ -112,6 +118,55 @@ resource "google_storage_bucket" "raw_data_lake" {
 }
 
 # ------------------------------------------------------------------------------
+# GCS AI Workspace Bucket (Chat Sessions + Distilled Agent Memories)
+# ------------------------------------------------------------------------------
+resource "google_storage_bucket" "ai_workspace" {
+  name                        = local.ai_workspace_bucket_name
+  project                     = var.project_id
+  location                    = var.region
+  storage_class               = "STANDARD"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = var.gcs_force_destroy
+
+  soft_delete_policy {
+    retention_duration_seconds = 604800 # 7 days
+  }
+
+  encryption {
+    customer_supplied_encryption_enforcement_config {
+      restriction_mode = "FullyRestricted"
+    }
+  }
+
+  lifecycle_rule {
+    action {
+      type = "Delete"
+    }
+    condition {
+      age            = var.ai_workspace_session_retention_days
+      matches_prefix = ["chat_sessions/"]
+    }
+  }
+
+  lifecycle_rule {
+    action {
+      type = "AbortIncompleteMultipartUpload"
+    }
+    condition {
+      age = 7
+    }
+  }
+
+  labels = {
+    layer       = "ai_workspace"
+    data_domain = "agent_memory"
+  }
+
+  depends_on = [google_project_service.required_apis]
+}
+
+# ------------------------------------------------------------------------------
 # BigQuery Layered Datasets (raw_game_ops, raw_market, staging, analytics_marts)
 # ------------------------------------------------------------------------------
 resource "google_bigquery_dataset" "datasets" {
@@ -207,4 +262,10 @@ resource "google_project_iam_member" "ai_agent_project_roles" {
   project = var.project_id
   role    = each.value
   member  = "serviceAccount:${google_service_account.ai_agent_reader.email}"
+}
+
+resource "google_storage_bucket_iam_member" "ai_agent_workspace_object_user" {
+  bucket = google_storage_bucket.ai_workspace.name
+  role   = "roles/storage.objectUser"
+  member = "serviceAccount:${google_service_account.ai_agent_reader.email}"
 }

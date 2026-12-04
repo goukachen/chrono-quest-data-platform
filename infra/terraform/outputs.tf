@@ -29,3 +29,13 @@ output "dbt_runner_wif_member" {
   description = "Workload Identity Federation principalSet bound to dbt-runner when github_repository is configured."
   value       = length(google_service_account_iam_member.dbt_runner_wif_user) > 0 ? google_service_account_iam_member.dbt_runner_wif_user[0].member : null
 }
+
+output "ai_workspace_bucket_name" {
+  description = "Name of the GCS AI workspace bucket for agent chat sessions and distilled memories."
+  value       = google_storage_bucket.ai_workspace.name
+}
+
+output "ai_workspace_bucket_url" {
+  description = "GCS URI of the AI workspace bucket."
+  value       = google_storage_bucket.ai_workspace.url
+}
