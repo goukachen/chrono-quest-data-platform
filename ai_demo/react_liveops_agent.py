@@ -24,6 +24,7 @@ from security_guardrails import (  # noqa: E402
     check_data_freshness,
     mask_pii_data,
 )
+from memory_store import DEFAULT_ACTOR_ID  # noqa: E402
 from text_to_sql_demo import (  # noqa: E402
     ALLOWED_DATASET,
     DEEPSEEK_BASE_URL,
@@ -50,6 +51,7 @@ MAX_TOTAL_BYTES_BILLED = 100 * 1024 * 1024  # 100 MB cumulative cap per request
 MIN_REMAINING_BYTES_BUDGET = 10 * 1024 * 1024  # 10 MB BigQuery minimum billing unit
 MAX_SQL_QUERIES_PER_REQUEST = 3
 MAX_SQL_ERROR_RETRIES = 2
+MAX_CHAT_HISTORY_MESSAGES = 12  # Last 6 conversation turns (user + assistant)
 
 
 class SecurityViolationError(Exception):
@@ -131,8 +133,9 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "Search Chrono Quest internal LiveOps knowledge base documents "
             "(game_ops_benchmarks.md, cs_vip_retention_sop.md, "
             "event_postmortem_limited_gacha.md, liveops_roadmap_next_month.md, "
-            "auto_insights_log.md) for SLAs, compensation caps, historical lessons, "
-            "and upcoming schedules."
+            "auto_insights_log.md) AND durable workspace memories (definitions, "
+            "preferences, workflows, insights) for SLAs, compensation caps, "
+            "historical lessons, upcoming schedules, and saved team conventions."
         ),
         "parameters": {
             "type": "object",
@@ -186,11 +189,15 @@ class LiveOpsToolkit:
         project_id: str,
         bq_location: str = DEFAULT_BQ_LOCATION,
         budget: AgentBudget | None = None,
+        memory_store: Any | None = None,
+        actor_id: str = DEFAULT_ACTOR_ID,
     ) -> None:
         self.bq_client = bq_client
         self.project_id = project_id
         self.bq_location = bq_location
         self.budget = budget or AgentBudget()
+        self.memory_store = memory_store
+        self.actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
 
     def get_dbt_schema(self) -> str:
         """Return the governed dbt analytics_marts schema.yml metadata."""
@@ -258,40 +265,62 @@ class LiveOpsToolkit:
         return masked_json
 
     def search_internal_knowledge(self, query: str = "") -> str:
-        """Retrieve relevant Chrono Quest benchmarks and internal LiveOps SOPs."""
+        """Retrieve relevant Chrono Quest benchmarks, internal SOPs, and durable memories."""
         kb_text = load_knowledge_base()
-        if not kb_text:
+        clean_query = query.strip()
+
+        kb_section = ""
+        if kb_text:
+            if not clean_query:
+                kb_section = kb_text
+            else:
+                sections = re.split(
+                    r"(?=^--- \[(?:Benchmark|Internal) Doc: )",
+                    kb_text,
+                    flags=re.MULTILINE,
+                )
+                sections = [sec.strip() for sec in sections if sec.strip()]
+                terms = [
+                    t.lower()
+                    for t in re.split(r"[\s,、。/]+", clean_query)
+                    if t.strip()
+                ]
+
+                scored: list[tuple[int, str]] = []
+                for sec in sections:
+                    sec_lower = sec.lower()
+                    score = sum(sec_lower.count(term) for term in terms)
+                    if clean_query.lower() in sec_lower:
+                        score += 5
+                    if score > 0:
+                        scored.append((score, sec))
+
+                if scored:
+                    scored.sort(key=lambda item: item[0], reverse=True)
+                    kb_section = "\n\n".join(sec for _, sec in scored)
+                else:
+                    kb_section = kb_text
+
+        memory_section = ""
+        if self.memory_store is not None:
+            memory_section = (
+                self.memory_store.search_memories(self.actor_id, query=clean_query)
+                or ""
+            ).strip()
+
+        if kb_section and memory_section:
+            combined = (
+                f"{kb_section}\n\n"
+                f"### Durable Workspace Memories\n{memory_section}"
+            )
+        elif memory_section:
+            combined = f"### Durable Workspace Memories\n{memory_section}"
+        elif kb_section:
+            combined = kb_section
+        else:
             return "Internal knowledge base is empty."
 
-        clean_query = query.strip()
-        if not clean_query:
-            masked_kb, _ = mask_pii_data(kb_text)
-            return masked_kb
-
-        sections = re.split(
-            r"(?=^--- \[(?:Benchmark|Internal) Doc: )",
-            kb_text,
-            flags=re.MULTILINE,
-        )
-        sections = [sec.strip() for sec in sections if sec.strip()]
-        terms = [t.lower() for t in re.split(r"[\s,、。/]+", clean_query) if t.strip()]
-
-        scored: list[tuple[int, str]] = []
-        for sec in sections:
-            sec_lower = sec.lower()
-            score = sum(sec_lower.count(term) for term in terms)
-            if clean_query.lower() in sec_lower:
-                score += 5
-            if score > 0:
-                scored.append((score, sec))
-
-        if scored:
-            scored.sort(key=lambda item: item[0], reverse=True)
-            selected = "\n\n".join(sec for _, sec in scored)
-        else:
-            selected = kb_text
-
-        masked_selected, _ = mask_pii_data(selected)
+        masked_selected, _ = mask_pii_data(combined)
         return masked_selected
 
     def get_jp_appstore_ranking(self, limit: int = 20) -> str:
@@ -340,15 +369,15 @@ class LiveOpsToolkit:
         return f"Tool Error: Unknown tool '{name}'."
 
 
-def _build_system_prompt(project_id: str) -> str:
+def _build_system_prompt(project_id: str, memory_index: str = "") -> str:
     """Build the Senior Japanese Mobile Game LiveOps Lead system prompt."""
-    return f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese mobile RPGs, currently leading live operations for Chrono Quest (iOS / Android / PC).
+    prompt = f"""You are a Senior LiveOps Lead with 10 years of experience operating hit Japanese mobile RPGs, currently leading live operations for Chrono Quest (iOS / Android / PC).
 
 ### Planning & Tool Routing Strategy
 1. First plan which information you actually need before calling tools:
    - For pure SOP, compensation policy, roadmap, or platform health questions, call `search_internal_knowledge` and/or `check_platform_health` directly — do NOT waste BigQuery queries when database data is unnecessary.
    - Before writing any BigQuery SQL, inspect the schema via `get_dbt_schema` (unless already retrieved in this session).
-   - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue performance), pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if anomalies appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation caps, historical gacha postmortem, next-month roadmap) and `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
+   - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue performance), pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if anomalies appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation caps, historical gacha postmortem, next-month roadmap, and durable team memories) and `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
    - If `execute_readonly_bigquery` returns a `SQL Execution Error` (syntax or column mistake), diagnose the error against `get_dbt_schema` and rewrite/retry the SQL cleanly (max 2 retries).
 2. **Prediction vs. Analysis Separation**:
    - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities (`churn_probability`), or ML key churn attributions (`top_churn_driver_1` / `top_churn_driver_2`), query `mart_ml_kpi_forecast` and/or `mart_ml_player_churn_scores` via `execute_readonly_bigquery` first. **NEVER let the LLM guess future trends or fabricate churn probabilities**.
@@ -362,9 +391,21 @@ def _build_system_prompt(project_id: str) -> str:
 
 ### Response Style & Factuality Rules
 - Reply in the EXACT SAME LANGUAGE as the user's question (Chinese, Japanese, or English).
-- Strictly ground every metric, date, field name, SLA, and competitor rank in observed tool outputs. NEVER fabricate columns, timestamps, or numbers.
-- Write naturally, insightfully, and concisely like an experienced LiveOps director briefing leadership—avoid rigid, robotic bureaucratic numbering templates while keeping key takeaways scannable.
-""".strip()
+- **Lead with a one-sentence plain-language takeaway (一句话大白话结论)** summarizing the core conclusion before giving supporting details.
+- **Translate technical & ML jargon into plain business language**: explain `driver_1_attribution` / `top_churn_driver_1` as the primary churn reason ("最主要的劝退原因" / "主な離脱要因" / "primary churn driver"), explain `95% confidence lower bound` / `lower_bound_95` as the normal fluctuation floor ("正常波动底线" / "通常変動の下限"), and describe metrics like `ARPPU` (average spend per paying user) and `LTV` (total cumulative spend) intuitively.
+- **Prioritize actionable next steps** clearly ("what to do first, then next" / "先做什么、再做什么"); NEVER dump raw SQL queries or large raw JSON blocks in the main response.
+- Strictly ground every metric, date, field meaning, SLA, attachment insight, and competitor rank in observed tool outputs or user-provided context. NEVER fabricate columns, timestamps, or numbers."""
+
+    clean_index = (memory_index or "").strip()
+    if clean_index:
+        masked_index, _ = mask_pii_data(clean_index)
+        prompt += (
+            "\n\n### Durable User & Team Memory Index\n"
+            "Follow these persisted definitions, preferences, workflows, and insights when relevant. "
+            "Call `search_internal_knowledge` if you need full details or evidence for any listed memory entry:\n"
+            f"{masked_index}"
+        )
+    return prompt.strip()
 
 
 def _build_gemini_tools() -> list[Any]:
@@ -442,12 +483,16 @@ def _build_gemini_contents_from_canonical(
     question: str,
     canonical_turns: list[CanonicalToolTurn],
     force_final_instruction: str | None = None,
+    extra_user_parts: list[Any] | None = None,
 ) -> list[Any]:
     """Build google-genai Content list from canonical turns (used on fresh or fallback init)."""
+    first_parts: list[Any] = [genai.types.Part.from_text(text=question)]
+    if extra_user_parts:
+        first_parts.extend(extra_user_parts)
     contents: list[Any] = [
         genai.types.Content(
             role="user",
-            parts=[genai.types.Part.from_text(text=question)],
+            parts=first_parts,
         )
     ]
     for turn in canonical_turns:
@@ -614,6 +659,84 @@ def _summarize_tool_status(result_text: str) -> str:
     return "ok"
 
 
+def _format_chat_history_block(chat_history: list[dict[str, Any]] | None) -> str:
+    """Format up to the last 6 conversation turns (12 messages) with PII masking."""
+    if not chat_history:
+        return ""
+    recent = list(chat_history)[-MAX_CHAT_HISTORY_MESSAGES:]
+    lines: list[str] = []
+    for msg in recent:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower() or "user"
+        raw_content = str(msg.get("content") or "").strip()
+        if not raw_content:
+            continue
+        masked_content, _ = mask_pii_data(raw_content)
+        lines.append(f"- [{role}]: {masked_content}")
+    if not lines:
+        return ""
+    return "### Recent Conversation History\n" + "\n".join(lines)
+
+
+def _prepare_attachment_context(
+    attachments: list[Any] | None,
+) -> tuple[str, list[Any], list[str]]:
+    """Build masked text context and Gemini binary Part list from ParsedAttachment items."""
+    if not attachments:
+        return "", [], []
+
+    text_blocks: list[str] = []
+    gemini_binary_parts: list[Any] = []
+    skipped_binary_names: list[str] = []
+
+    for att in attachments:
+        if isinstance(att, dict):
+            raw_name = str(att.get("filename") or "attachment")
+            kind = str(att.get("kind") or "text")
+            mime_type = str(att.get("mime_type") or "application/octet-stream")
+            raw_text = str(att.get("text_context") or att.get("summary") or "")
+            binary_bytes = att.get("binary_bytes")
+            warnings = list(att.get("warnings") or [])
+        else:
+            raw_name = str(getattr(att, "filename", "attachment"))
+            kind = str(getattr(att, "kind", "text"))
+            mime_type = str(getattr(att, "mime_type", "application/octet-stream"))
+            raw_text = str(
+                getattr(att, "text_context", "") or getattr(att, "summary", "")
+            )
+            binary_bytes = getattr(att, "binary_bytes", None)
+            warnings = list(getattr(att, "warnings", ()) or ())
+
+        masked_name, _ = mask_pii_data(raw_name)
+        masked_text, _ = mask_pii_data(raw_text.strip())
+        header = f"#### Attachment: {masked_name} (`{kind}`, `{mime_type}`)"
+        block_lines = [header]
+        if masked_text:
+            block_lines.append(masked_text)
+        if warnings:
+            masked_warnings = "; ".join(mask_pii_data(str(w))[0] for w in warnings)
+            block_lines.append(f"Warnings: {masked_warnings}")
+        text_blocks.append("\n".join(block_lines))
+
+        if isinstance(binary_bytes, (bytes, bytearray)) and len(binary_bytes) > 0:
+            resolved_mime = mime_type.strip() or "application/octet-stream"
+            gemini_binary_parts.append(
+                genai.types.Part.from_bytes(
+                    data=bytes(binary_bytes),
+                    mime_type=resolved_mime,
+                )
+            )
+            skipped_binary_names.append(masked_name)
+
+    combined_text = (
+        "### User-Provided Attachments (PII-Masked)\n" + "\n\n".join(text_blocks)
+        if text_blocks
+        else ""
+    )
+    return combined_text, gemini_binary_parts, skipped_binary_names
+
+
 def run_react_agent(
     question: str,
     provider: str | None = None,
@@ -621,6 +744,10 @@ def run_react_agent(
     bq_client: bigquery.Client | None = None,
     project_id: str | None = None,
     bq_location: str | None = None,
+    chat_history: list[dict[str, Any]] | None = None,
+    attachments: list[Any] | None = None,
+    memory_store: Any | None = None,
+    actor_id: str = DEFAULT_ACTOR_ID,
 ) -> dict[str, Any]:
     """Run a bounded manual ReAct loop with hard security, budget, and time caps."""
     clean_question = question.strip()
@@ -655,17 +782,57 @@ def run_react_agent(
         location=resolved_location,
     )
 
+    resolved_actor_id = (actor_id or DEFAULT_ACTOR_ID).strip() or DEFAULT_ACTOR_ID
+    memory_index = ""
+    if memory_store is not None:
+        memory_index = (memory_store.build_memory_index(resolved_actor_id) or "").strip()
+
     budget = AgentBudget()
     toolkit = LiveOpsToolkit(
         bq_client=client,
         project_id=resolved_project_id,
         bq_location=resolved_location,
         budget=budget,
+        memory_store=memory_store,
+        actor_id=resolved_actor_id,
     )
-    system_prompt = _build_system_prompt(resolved_project_id)
+    system_prompt = _build_system_prompt(
+        resolved_project_id,
+        memory_index=memory_index,
+    )
+
+    masked_question, _ = mask_pii_data(clean_question)
+    history_block = _format_chat_history_block(chat_history)
+    attachment_text_block, binary_parts, skipped_binary_names = (
+        _prepare_attachment_context(attachments)
+    )
+
+    context_sections = [s for s in (history_block, attachment_text_block) if s]
+    if context_sections:
+        gemini_user_prompt = (
+            "\n\n".join(context_sections)
+            + f"\n\n### Current Question\n{masked_question}"
+        )
+    else:
+        gemini_user_prompt = masked_question
+
+    if skipped_binary_names:
+        skipped_notice = (
+            "[System Notice: Binary attachment(s) (image or scanned PDF: "
+            f"{', '.join(skipped_binary_names)}) were skipped because the DeepSeek "
+            "text-only path does not support raw binary bytes. Answer using the "
+            "available text context and tools.]"
+        )
+        deepseek_user_prompt = f"{gemini_user_prompt}\n\n{skipped_notice}"
+    else:
+        deepseek_user_prompt = gemini_user_prompt
 
     canonical_turns: list[CanonicalToolTurn] = []
-    gemini_contents = _build_gemini_contents_from_canonical(clean_question, canonical_turns)
+    gemini_contents = _build_gemini_contents_from_canonical(
+        gemini_user_prompt,
+        canonical_turns,
+        extra_user_parts=binary_parts or None,
+    )
     tool_trace: list[dict[str, Any]] = []
     fallback_triggered = False
 
@@ -681,7 +848,7 @@ def run_react_agent(
         if active_provider == "deepseek":
             return _step_deepseek(
                 system_prompt=system_prompt,
-                question=clean_question,
+                question=deepseek_user_prompt,
                 canonical_turns=canonical_turns,
                 timeout_seconds=step_timeout,
                 allow_tools=allow_tools,
@@ -717,7 +884,7 @@ def run_react_agent(
                     ds_timeout = min(LLM_TIMEOUT_SECONDS, max(5.0, remaining_after))
                     return _step_deepseek(
                         system_prompt=system_prompt,
-                        question=clean_question,
+                        question=deepseek_user_prompt,
                         canonical_turns=canonical_turns,
                         timeout_seconds=ds_timeout,
                         allow_tools=allow_tools,
