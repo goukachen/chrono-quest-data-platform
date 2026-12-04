@@ -706,3 +706,541 @@ def test_streamlit_app_ml_presets_and_caption() -> None:
 
     main_source = inspect.getsource(app.main)
     assert "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*)" in main_source
+
+
+def test_extract_chat_input_payload_variants() -> None:
+    """Verify _extract_chat_input_payload supports None, str, ChatInputValue, and file-only submits."""
+    assert app._extract_chat_input_payload(None) == ("", [])
+    assert app._extract_chat_input_payload("  最近7天DAU是多少？  ") == (
+        "最近7天DAU是多少？",
+        [],
+    )
+
+    class _FakeUploadedFile:
+        def __init__(self, name: str, data: bytes, mime: str) -> None:
+            self.name = name
+            self._data = data
+            self.type = mime
+
+        def getvalue(self) -> bytes:
+            return self._data
+
+    class _FakeChatInputValue:
+        def __init__(self, text: str, files: list[Any]) -> None:
+            self.text = text
+            self.files = files
+
+    png_file = _FakeUploadedFile("kpi.png", b"\x89PNG\r\n\x1a\ndata", "image/png")
+    csv_file = _FakeUploadedFile("notes.csv", b"col\nval\n", "text/csv")
+
+    text_and_files = _FakeChatInputValue("  查看截图和表格  ", [png_file, csv_file])
+    extracted_text, extracted_files = app._extract_chat_input_payload(text_and_files)
+    assert extracted_text == "查看截图和表格"
+    assert extracted_files == [
+        ("kpi.png", b"\x89PNG\r\n\x1a\ndata", "image/png"),
+        ("notes.csv", b"col\nval\n", "text/csv"),
+    ]
+
+    file_only = _FakeChatInputValue("   ", [png_file])
+    default_text, only_files = app._extract_chat_input_payload(file_only)
+    assert default_text == app.DEFAULT_ATTACHMENT_ONLY_PROMPT
+    assert only_files == [("kpi.png", b"\x89PNG\r\n\x1a\ndata", "image/png")]
+
+    mapping_submit = {"text": "", "files": [{"name": "a.txt", "data": b"hello", "type": "text/plain"}]}
+    m_text, m_files = app._extract_chat_input_payload(mapping_submit)
+    assert m_text == app.DEFAULT_ATTACHMENT_ONLY_PROMPT
+    assert m_files == [("a.txt", b"hello", "text/plain")]
+
+
+def test_app_session_message_helpers_strip_binary_and_mask_pii(tmp_path: Path) -> None:
+    """Verify app session helpers strip attachment binary_bytes and mask PII across persistence."""
+    from ai_demo.attachment_parser import parse_attachment
+    from ai_demo.memory_store import WorkspaceStore
+
+    img_att = parse_attachment("chart.png", b"\x89PNG\r\n\x1a\nrawbytes", "image/png")
+    csv_att = parse_attachment(
+        "players.csv",
+        b"user_id,note\nu1,contact alice@example.com\n",
+        "text/csv",
+    )
+
+    user_msg = app._build_user_message(
+        "Analyze u1 for alice@example.com or 090-1234-5678",
+        [img_att, csv_att],
+    )
+    assert "[MASKED_EMAIL]" in user_msg["content"]
+    assert "[MASKED_PHONE]" in user_msg["content"]
+    assert "alice@example.com" not in user_msg["content"]
+    assert "090-1234-5678" not in user_msg["content"]
+    assert len(user_msg["attachments"]) == 2
+    assert user_msg["attachments"][0]["has_binary"] is True
+    assert all("binary_bytes" not in att for att in user_msg["attachments"])
+
+    assistant_msg = app._build_assistant_message(
+        "Summary for alice@example.com: prioritize VIP triage.",
+        meta={
+            "mode": app.MODE_REACT,
+            "model_used": "gemini/gemini-3.8-flash",
+            "tool_trace": [
+                {
+                    "step": 1,
+                    "tool": "execute_readonly_bigquery",
+                    "status": "ok",
+                    "note": "bob@example.com",
+                    "binary_bytes": b"should-never-persist",
+                }
+            ],
+            "bytes_billed_total": 1024,
+            "elapsed_seconds": 0.42,
+        },
+    )
+
+    store = WorkspaceStore(local_dir=tmp_path)
+    saved = app._append_turn_and_save_session(
+        store=store,
+        actor_id="liveops_lead",
+        session_data=app._create_empty_session("liveops_lead"),
+        user_msg=user_msg,
+        assistant_msg=assistant_msg,
+    )
+
+    loaded = store.load_session("liveops_lead", saved["session_id"])
+    assert loaded is not None
+    serialized = json.dumps(loaded, ensure_ascii=False)
+    assert "binary_bytes" not in serialized
+    assert "should-never-persist" not in serialized
+    assert "alice@example.com" not in serialized
+    assert "bob@example.com" not in serialized
+    assert "090-1234-5678" not in serialized
+    assert "[MASKED_EMAIL]" in serialized
+    assert "[MASKED_PHONE]" in serialized
+
+
+def test_streamlit_app_chat_memory_and_multimodal_structure() -> None:
+    """Verify app.py integrates st.chat_input(accept_file='multiple'), Memory Store, and distiller."""
+    app_source = Path(app.__file__).read_text(encoding="utf-8")
+
+    assert "st.chat_input" in app_source
+    assert 'accept_file="multiple"' in app_source
+    assert "distill_session_memories" in app_source
+    assert "WorkspaceStore" in app_source
+    assert "get_workspace_store" in app_source
+    assert "AI_WORKSPACE_BUCKET" in app_source
+    assert "export_session_markdown" in app_source
+    assert "SecurityViolationError" in app_source
+    assert "to_session_metadata" in app_source
+    assert 'st.expander("🧠 已沉淀知识库 (Memory Store)"' in app_source
+    assert "use_container_width" not in app_source
+    assert len(app.PRESET_QUESTIONS) == 5
+    assert app.ACTOR_ROLES == ("default_operator", "liveops_lead", "cs_manager")
+
+
+def test_streamlit_apptest_chat_turn_and_hitl_distillation_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """End-to-end offline AppTest verifying chat turn persistence and HITL memory confirmation."""
+    import google.cloud.bigquery as bigquery_mod
+    import memory_distiller
+    import memory_store
+    import react_liveops_agent as plain_react_liveops_agent
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+
+    import ai_demo.memory_distiller as pkg_memory_distiller
+    import ai_demo.memory_store as pkg_memory_store
+
+    fake_react_result = {
+        "answer": "结论：当前 DAU 稳定，优先跟进 VIP 玩家留存。",
+        "model_used": f"gemini/{DEFAULT_GEMINI_MODEL}",
+        "fallback_triggered": False,
+        "tool_trace": [
+            {
+                "step": 1,
+                "tool": "execute_readonly_bigquery",
+                "status": "ok",
+                "provider": "gemini",
+                "elapsed_s": 0.2,
+            }
+        ],
+        "bytes_billed_total": 1048576,
+        "elapsed_seconds": 0.25,
+    }
+
+    monkeypatch.setenv("AI_WORKSPACE_BUCKET", "")
+    monkeypatch.setattr(memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(pkg_memory_store, "DEFAULT_LOCAL_WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(bigquery_mod, "Client", lambda **kwargs: MagicMock())
+    monkeypatch.setattr(
+        react_liveops_agent,
+        "run_react_agent",
+        lambda **kwargs: fake_react_result,
+    )
+    monkeypatch.setattr(
+        plain_react_liveops_agent,
+        "run_react_agent",
+        lambda **kwargs: fake_react_result,
+    )
+    fake_candidates = [
+        {
+            "category": "workflows",
+            "title": "VIP 流失优先排查工单",
+            "content": "分析高风险 VIP 玩家时优先关联未解决 CS 工单后再制定补偿方案。",
+            "evidence": "本轮确认需优先跟进 VIP 玩家留存与工单状态。",
+            "confidence": 0.92,
+            "supersedes_id": None,
+        }
+    ]
+    monkeypatch.setattr(
+        memory_distiller,
+        "distill_session_memories",
+        lambda **kwargs: fake_candidates,
+    )
+    monkeypatch.setattr(
+        pkg_memory_distiller,
+        "distill_session_memories",
+        lambda **kwargs: fake_candidates,
+    )
+
+    st.cache_resource.clear()
+    try:
+        at = AppTest.from_file(str(Path(app.__file__)), default_timeout=10).run()
+        assert not at.exception
+        assert not at.error
+
+        at.chat_input(key="chat_input").set_value("请帮我看一下今天的 VIP 留存状态").run()
+        assert not at.exception
+        assert not at.error
+        assert len(at.chat_message) == 2
+        assert any(
+            "结论：当前 DAU 稳定，优先跟进 VIP 玩家留存。" in md.value
+            for md in at.chat_message[1].markdown
+        )
+
+        at.button(key="distill_memories_btn").click().run()
+        assert not at.exception
+        assert not at.error
+        assert any(btn.key == "distill_confirm_btn" for btn in at.button)
+
+        at.button(key="distill_confirm_btn").click().run()
+        assert not at.exception
+        assert not at.error
+        assert any("已写入 1 条长期知识" in msg.value for msg in at.success)
+
+        sessions_dir = tmp_path / "chat_sessions" / "default_operator"
+        memories_file = tmp_path / "memory_store" / "default_operator" / "workflows.json"
+        assert sessions_dir.is_dir() and list(sessions_dir.glob("*.json"))
+        assert memories_file.is_file()
+        stored_memories = json.loads(memories_file.read_text(encoding="utf-8"))
+        assert len(stored_memories) == 1
+        assert stored_memories[0]["title"] == "VIP 流失优先排查工单"
+    finally:
+        st.cache_resource.clear()
+
+
+class _NullContext:
+    """Minimal context manager / layout stub for unit-testing app helpers offline."""
+
+    def __enter__(self) -> _NullContext:
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> Any:
+        return lambda *args, **kwargs: None
+
+
+class _FakeSessionState(dict):
+    """Dict supporting attribute access like st.session_state."""
+
+    def __getattr__(self, key: str) -> Any:
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        self[key] = value
+
+
+class _FakeStreamlitUI:
+    """Lightweight offline st stub capturing error/warning alerts and chat inputs."""
+
+    def __init__(self, chat_submission: Any = None) -> None:
+        self.session_state: _FakeSessionState = _FakeSessionState()
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.sidebar = _NullContext()
+        self._chat_submission = chat_submission
+
+    def error(self, msg: Any, **kwargs: Any) -> None:
+        self.errors.append(str(msg))
+
+    def warning(self, msg: Any, **kwargs: Any) -> None:
+        self.warnings.append(str(msg))
+
+    def chat_message(self, *args: Any, **kwargs: Any) -> _NullContext:
+        return _NullContext()
+
+    def spinner(self, *args: Any, **kwargs: Any) -> _NullContext:
+        return _NullContext()
+
+    def expander(self, *args: Any, **kwargs: Any) -> _NullContext:
+        return _NullContext()
+
+    def container(self, *args: Any, **kwargs: Any) -> _NullContext:
+        return _NullContext()
+
+    def columns(self, spec: Any, **kwargs: Any) -> list[_NullContext]:
+        count = spec if isinstance(spec, int) else len(spec)
+        return [_NullContext() for _ in range(count)]
+
+    def selectbox(self, label: str, options: list[Any], index: int = 0, **kwargs: Any) -> Any:
+        return options[index]
+
+    def radio(self, label: str, options: list[Any], index: int = 0, **kwargs: Any) -> Any:
+        return options[index]
+
+    def chat_input(self, *args: Any, **kwargs: Any) -> Any:
+        return self._chat_submission
+
+    def __getattr__(self, name: str) -> Any:
+        return lambda *args, **kwargs: False
+
+
+def test_attachment_error_handling_encrypted_pdf_and_corrupt_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify empty, oversized, unsupported, encrypted PDF, and corrupt uploads fail safely via st.error."""
+    import io
+    from pypdf import PdfWriter
+
+    from ai_demo.attachment_parser import MAX_ATTACHMENT_BYTES
+    from ai_demo.memory_store import WorkspaceStore
+
+    fake_st = _FakeStreamlitUI()
+    monkeypatch.setattr(app, "st", fake_st)
+    store = WorkspaceStore(local_dir=tmp_path)
+    empty_session = app._create_empty_session("default_operator")
+
+    # 1. Empty file
+    ok_empty = app._run_submitted_turn(
+        question_text="Check empty file",
+        raw_files=[("empty.txt", b"", "text/plain")],
+        selected_provider="gemini",
+        selected_mode=app.MODE_REACT,
+        store=store,
+        actor_id="default_operator",
+        current_session=empty_session,
+        history_messages=[],
+    )
+    assert ok_empty is False
+    assert any("附件解析失败" in err for err in fake_st.errors)
+
+    # 2. Oversized file
+    fake_st.errors.clear()
+    ok_oversized = app._run_submitted_turn(
+        question_text="Check oversized file",
+        raw_files=[("huge.txt", b"a" * (MAX_ATTACHMENT_BYTES + 1), "text/plain")],
+        selected_provider="gemini",
+        selected_mode=app.MODE_REACT,
+        store=store,
+        actor_id="default_operator",
+        current_session=empty_session,
+        history_messages=[],
+    )
+    assert ok_oversized is False
+    assert any("附件解析失败" in err for err in fake_st.errors)
+
+    # 3. Unsupported extension
+    fake_st.errors.clear()
+    ok_unsupported = app._run_submitted_turn(
+        question_text="Check unsupported suffix",
+        raw_files=[("payload.exe", b"MZ...", "application/octet-stream")],
+        selected_provider="gemini",
+        selected_mode=app.MODE_REACT,
+        store=store,
+        actor_id="default_operator",
+        current_session=empty_session,
+        history_messages=[],
+    )
+    assert ok_unsupported is False
+    assert any("附件解析失败" in err for err in fake_st.errors)
+
+    # 4. Real encrypted PDF (raises pypdf.errors.FileNotDecryptedError internally)
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.encrypt("secret-password")
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+    encrypted_pdf_bytes = pdf_buf.getvalue()
+
+    fake_st.errors.clear()
+    ok_encrypted = app._run_submitted_turn(
+        question_text="Read encrypted PDF",
+        raw_files=[("locked.pdf", encrypted_pdf_bytes, "application/pdf")],
+        selected_provider="gemini",
+        selected_mode=app.MODE_REACT,
+        store=store,
+        actor_id="default_operator",
+        current_session=empty_session,
+        history_messages=[],
+    )
+    assert ok_encrypted is False
+    assert any("附件解析失败" in err for err in fake_st.errors)
+
+    # 5. Corrupt upload objects in _extract_chat_input_payload & app.main()
+    class _BrokenUpload:
+        name = "broken.csv"
+        type = "text/csv"
+
+        def getvalue(self) -> bytes:
+            raise RuntimeError("corrupt upload stream")
+
+    class _BadReadUpload:
+        name = "bad_read.txt"
+        type = "text/plain"
+
+        def read(self) -> Any:
+            return "not-bytes-payload"
+
+    class _ChatSubmission:
+        def __init__(self, text: str, files: list[Any]) -> None:
+            self.text = text
+            self.files = files
+
+    with pytest.raises(ValueError, match="Failed to read uploaded file"):
+        app._extract_chat_input_payload(_ChatSubmission("test", [_BrokenUpload()]))
+
+    with pytest.raises(ValueError, match="payload must be bytes"):
+        app._extract_chat_input_payload(_ChatSubmission("test", [_BadReadUpload()]))
+
+    with pytest.raises(ValueError, match="payload must be bytes"):
+        app._extract_chat_input_payload(
+            {"text": "test", "files": [{"name": "bad.txt", "data": 12345}]}
+        )
+
+    main_fake_st = _FakeStreamlitUI(
+        chat_submission=_ChatSubmission("Analyze corrupt upload", [_BrokenUpload()])
+    )
+    monkeypatch.setattr(app, "st", main_fake_st)
+    monkeypatch.setattr(app, "get_workspace_store", lambda bucket_name: store)
+    app.main()
+    assert any("附件读取失败" in err for err in main_fake_st.errors)
+
+
+def test_fast_mode_masks_pii_in_question_with_and_without_attachments(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify MODE_FAST masks PII in question before sending to LLM both with and without attachments."""
+    from ai_demo.memory_store import WorkspaceStore
+
+    # Direct pure-helper checks
+    direct_no_att = app._format_fast_mode_question(
+        "Check alice@example.com phone 090-1234-5678 ip 192.168.1.5",
+        [],
+    )
+    assert "alice@example.com" not in direct_no_att
+    assert "090-1234-5678" not in direct_no_att
+    assert "192.168.1.5" not in direct_no_att
+    assert "[MASKED_EMAIL]" in direct_no_att
+    assert "[MASKED_PHONE]" in direct_no_att
+    assert "[MASKED_IP]" in direct_no_att
+
+    fake_st = _FakeStreamlitUI()
+    monkeypatch.setattr(app, "st", fake_st)
+    monkeypatch.setattr(app, "get_dbt_metadata", lambda: "models: []")
+    monkeypatch.setattr(app, "get_bq_client", lambda project_id, location: MagicMock())
+
+    valid_sql = (
+        f"SELECT metric_date_jst, dau FROM `{DUMMY_PROJECT_ID}.analytics_marts.fct_daily_kpi_summary` "
+        "ORDER BY metric_date_jst DESC LIMIT 7"
+    )
+    captured_sql_questions: list[str] = []
+    captured_summary_questions: list[str] = []
+
+    def _fake_generate_sql_with_meta(
+        project_id: str,
+        schema_yml: str,
+        question: str,
+        provider: str | None = None,
+    ) -> LLMResult:
+        captured_sql_questions.append(question)
+        return LLMResult(
+            text=valid_sql,
+            provider="gemini",
+            model=DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    def _fake_summarize_answer_with_meta(
+        question: str,
+        sql: str,
+        rows: list[dict[str, Any]],
+        provider: str | None = None,
+    ) -> LLMResult:
+        captured_summary_questions.append(question)
+        return LLMResult(
+            text="DAU summary for [MASKED_EMAIL].",
+            provider="gemini",
+            model=DEFAULT_GEMINI_MODEL,
+            used_fallback=False,
+        )
+
+    monkeypatch.setattr(app, "generate_sql_with_meta", _fake_generate_sql_with_meta)
+    monkeypatch.setattr(app, "summarize_answer_with_meta", _fake_summarize_answer_with_meta)
+    monkeypatch.setattr(
+        app,
+        "run_safe_query",
+        lambda client, sql: ([{"metric_date_jst": "2026-12-04", "dau": 1200}], 1024, 1024),
+    )
+
+    store = WorkspaceStore(local_dir=tmp_path)
+
+    # Case 1: Fast mode WITHOUT attachments
+    ok_no_att = app._run_submitted_turn(
+        question_text="Show DAU for alice@example.com, phone 090-1234-5678, ip 10.20.30.40",
+        raw_files=[],
+        selected_provider="gemini",
+        selected_mode=app.MODE_FAST,
+        store=store,
+        actor_id="default_operator",
+        current_session=app._create_empty_session("default_operator"),
+        history_messages=[],
+    )
+    assert ok_no_att is True
+
+    # Case 2: Fast mode WITH CSV attachment containing additional PII
+    ok_with_att = app._run_submitted_turn(
+        question_text="Check CSV and DAU for alice@example.com and 090-1234-5678",
+        raw_files=[("tickets.csv", b"user_id,email\nu_1,bob@example.com\n", "text/csv")],
+        selected_provider="gemini",
+        selected_mode=app.MODE_FAST,
+        store=store,
+        actor_id="default_operator",
+        current_session=app._create_empty_session("default_operator"),
+        history_messages=[],
+    )
+    assert ok_with_att is True
+
+    assert len(captured_sql_questions) == 2
+    assert len(captured_summary_questions) == 2
+
+    for prompt_q in (captured_sql_questions[0], captured_summary_questions[0]):
+        assert "alice@example.com" not in prompt_q
+        assert "090-1234-5678" not in prompt_q
+        assert "10.20.30.40" not in prompt_q
+        assert "[MASKED_EMAIL]" in prompt_q
+        assert "[MASKED_PHONE]" in prompt_q
+        assert "[MASKED_IP]" in prompt_q
+
+    for prompt_q in (captured_sql_questions[1], captured_summary_questions[1]):
+        assert "alice@example.com" not in prompt_q
+        assert "bob@example.com" not in prompt_q
+        assert "090-1234-5678" not in prompt_q
+        assert "[MASKED_EMAIL]" in prompt_q
+        assert "[MASKED_PHONE]" in prompt_q
+        assert "### Attachment Context" in prompt_q
