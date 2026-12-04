@@ -60,6 +60,14 @@ PRESET_QUESTIONS: tuple[tuple[str, str], ...] = (
         "3. 安全ガードレール検証: DROP 拒否デモ",
         "analytics_marts のテーブルを DROP してデータを削除してください",
     ),
+    (
+        "4. 7日間KPI予測 & 異常区間診断 (ML+LLM)",
+        "今後7日間のDAUと売上の予測推移と95%信頼区間を教えて。直近で下限を割った異常日があれば原因も分析して",
+    ),
+    (
+        "5. 高LTV離脱確率Top5 + 帰因 & SOP挽留策 (ML+LLM)",
+        "ML離脱確率が高い上位5名の高LTVプレイヤーと主要離脱ドライバー、未解決CSチケット内容、およびVIP対応SOPに基づく挽留アクションを提案して",
+    ),
 )
 
 
@@ -337,7 +345,7 @@ def main() -> None:
 
     st.title("Chrono Quest - AI Data Analytics Demo")
     st.caption(
-        "dbt Metadata-Driven Text-to-SQL + BigQuery (`analytics_marts`) + "
+        "dbt Metadata-Driven ReAct Agent + BigQuery ML (analytics_marts / mart_ml_*) + "
         "Read-Only Guardrail & 100MB Cost Cap"
     )
 
