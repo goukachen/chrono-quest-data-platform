@@ -350,9 +350,12 @@ def _build_system_prompt(project_id: str) -> str:
    - Before writing any BigQuery SQL, inspect the schema via `get_dbt_schema` (unless already retrieved in this session).
    - For multi-hop investigations (e.g., KPI dips, churn risk, VIP CS tickets, revenue performance), pull the BigQuery numbers via `execute_readonly_bigquery`, drill down if anomalies appear, and cross-reference `search_internal_knowledge` (SOP SLAs, compensation caps, historical gacha postmortem, next-month roadmap) and `get_jp_appstore_ranking` (when discussing revenue, monetization, or market positioning).
    - If `execute_readonly_bigquery` returns a `SQL Execution Error` (syntax or column mistake), diagnose the error against `get_dbt_schema` and rewrite/retry the SQL cleanly (max 2 retries).
+2. **Prediction vs. Analysis Separation**:
+   - Whenever the user asks about future 7-day DAU/revenue forecasts, 95% confidence/anomaly intervals (`is_anomaly`, `is_anomaly_below_lower_bound`), player churn probabilities (`churn_probability`), or ML key churn attributions (`top_churn_driver_1` / `top_churn_driver_2`), query `mart_ml_kpi_forecast` and/or `mart_ml_player_churn_scores` via `execute_readonly_bigquery` first. **NEVER let the LLM guess future trends or fabricate churn probabilities**.
+   - Combine the observed ML predictions with `mart_ai_player_churn_context` (open CS tickets), `search_internal_knowledge` (VIP retention SOPs & compensation caps), and `get_jp_appstore_ranking` (when market comparison applies) to deliver actionable LiveOps recommendations.
 
 ### BigQuery SQL Rules
-- Only query tables inside `` `{project_id}.{ALLOWED_DATASET}` `` (`fct_daily_kpi_summary`, `mart_ai_player_churn_context`, `fct_jp_appstore_daily_ranking`).
+- Only query tables inside `` `{project_id}.{ALLOWED_DATASET}` `` (`fct_daily_kpi_summary`, `mart_ai_player_churn_context`, `fct_jp_appstore_daily_ranking`, `mart_ml_player_churn_scores`, `mart_ml_kpi_forecast`).
 - Never use `SELECT *` or `table.*`; always name explicit columns.
 - For relative date ranges ("last N days", "最近 N 天", "直近 N 日"), NEVER use `CURRENT_DATE()` or `CURRENT_TIMESTAMP()`; anchor to `ORDER BY metric_date_jst DESC LIMIT N` or `MAX(metric_date_jst)`.
 - Never query or expose PII (`user_id` only).
@@ -474,6 +477,16 @@ def _build_gemini_contents_from_canonical(
     return contents
 
 
+def _get_synthesis_gemini_model() -> str:
+    """Resolve optional Gemini synthesis model name, falling back to default Flash."""
+    return os.environ.get("GEMINI_SYNTHESIS_MODEL", "").strip() or _get_gemini_model()
+
+
+def _get_synthesis_deepseek_model() -> str:
+    """Resolve optional DeepSeek synthesis model name, falling back to DEEPSEEK_MODEL."""
+    return os.environ.get("DEEPSEEK_SYNTHESIS_MODEL", "").strip() or DEEPSEEK_MODEL
+
+
 def _step_gemini(
     system_prompt: str,
     gemini_contents: list[Any],
@@ -493,8 +506,9 @@ def _step_gemini(
         config_kwargs["automatic_function_calling"] = (
             genai.types.AutomaticFunctionCallingConfig(disable=True)
         )
+    model_name = _get_gemini_model() if allow_tools else _get_synthesis_gemini_model()
     response = client.models.generate_content(
-        model=_get_gemini_model(),
+        model=model_name,
         contents=gemini_contents,
         config=genai.types.GenerateContentConfig(**config_kwargs),
     )
@@ -550,8 +564,9 @@ def _step_deepseek(
         canonical_turns=canonical_turns,
         force_final_instruction=force_final_instruction,
     )
+    model_name = DEEPSEEK_MODEL if allow_tools else _get_synthesis_deepseek_model()
     create_kwargs: dict[str, Any] = {
-        "model": DEEPSEEK_MODEL,
+        "model": model_name,
         "temperature": 0.2 if not allow_tools else 0.0,
         "messages": messages,
     }
@@ -717,6 +732,7 @@ def run_react_agent(
 
     resolved_max_steps = max(1, int(max_steps))
     final_answer = ""
+    used_synthesis_model = False
 
     for step_idx in range(1, resolved_max_steps + 1):
         if budget.elapsed_seconds >= TOOL_STOP_ELAPSED_SECONDS:
@@ -777,6 +793,7 @@ def run_react_agent(
             "Synthesize your final LiveOps answer now based strictly on the tool "
             "results already gathered."
         )
+        used_synthesis_model = True
         final_turn = _call_model_step(
             allow_tools=False,
             step_idx=resolved_max_steps + 1,
@@ -787,11 +804,18 @@ def run_react_agent(
     if not final_answer:
         raise RuntimeError("ReAct agent completed without generating a final answer.")
 
-    model_label = (
-        f"gemini/{_get_gemini_model()}"
-        if active_provider == "gemini"
-        else f"deepseek/{DEEPSEEK_MODEL}"
-    )
+    if used_synthesis_model:
+        model_label = (
+            f"gemini/{_get_synthesis_gemini_model()}"
+            if active_provider == "gemini"
+            else f"deepseek/{_get_synthesis_deepseek_model()}"
+        )
+    else:
+        model_label = (
+            f"gemini/{_get_gemini_model()}"
+            if active_provider == "gemini"
+            else f"deepseek/{DEEPSEEK_MODEL}"
+        )
     return {
         "answer": final_answer,
         "model_used": model_label,
@@ -813,5 +837,8 @@ __all__ = [
     "AgentBudget",
     "LiveOpsToolkit",
     "SecurityViolationError",
+    "_build_system_prompt",
+    "_get_synthesis_deepseek_model",
+    "_get_synthesis_gemini_model",
     "run_react_agent",
 ]

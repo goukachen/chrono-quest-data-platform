@@ -225,6 +225,61 @@ def fetch_latest_market_ranking(
     }
 
 
+def fetch_ml_predictions(
+    bq_client: bigquery.Client,
+    project_id: str,
+) -> dict[str, Any]:
+    """Pull BigQuery ML forecast/anomaly and high-risk churn scores with graceful degradation."""
+    forecast_sql_raw = (
+        "SELECT forecast_record_id, metric_date_jst, metric_name, record_type, "
+        "actual_value, forecast_value, lower_bound_95, upper_bound_95, "
+        "is_anomaly, is_anomaly_below_lower_bound, anomaly_probability, model_version "
+        f"FROM `{project_id}.{ALLOWED_DATASET}.mart_ml_kpi_forecast` "
+        "WHERE record_type = 'forecast' OR (record_type = 'actual' AND is_anomaly = TRUE) "
+        "ORDER BY metric_name ASC, metric_date_jst ASC "
+        "LIMIT 50"
+    )
+    churn_sql_raw = (
+        "SELECT user_id, as_of_date_jst, platform, country, lifetime_value_jpy, "
+        "churn_probability, ml_risk_tier, top_churn_driver_1, driver_1_attribution, "
+        "top_churn_driver_2, driver_2_attribution, model_version "
+        f"FROM `{project_id}.{ALLOWED_DATASET}.mart_ml_player_churn_scores` "
+        "WHERE ml_risk_tier IN ('Critical', 'High') "
+        "ORDER BY churn_probability DESC, lifetime_value_jpy DESC "
+        "LIMIT 15"
+    )
+    try:
+        forecast_sql = validate_read_only_sql(forecast_sql_raw, project_id)
+        churn_sql = validate_read_only_sql(churn_sql_raw, project_id)
+        forecast_rows, _, forecast_billed = run_safe_query(bq_client, forecast_sql)
+        churn_rows, _, churn_billed = run_safe_query(bq_client, churn_sql)
+    except Exception as exc:
+        warning = str(exc)
+        print(
+            f"[Step A ML Warning] BigQuery ML predictions unavailable, skipping gracefully: {warning}",
+            file=sys.stderr,
+        )
+        return {
+            "available": False,
+            "warning": warning,
+            "kpi_forecast": [],
+            "kpi_anomalies": [],
+            "high_risk_churn_players": [],
+            "bytes_billed": 0,
+        }
+
+    kpi_forecast = [r for r in forecast_rows if r.get("record_type") == "forecast"]
+    kpi_anomalies = [r for r in forecast_rows if r.get("record_type") == "actual"]
+    return {
+        "available": True,
+        "warning": "",
+        "kpi_forecast": kpi_forecast,
+        "kpi_anomalies": kpi_anomalies,
+        "high_risk_churn_players": churn_rows,
+        "bytes_billed": forecast_billed + churn_billed,
+    }
+
+
 def parse_drilldown_decision(raw_text: str) -> dict[str, Any]:
     """Extract JSON triage decision from LLM output defensively."""
     cleaned = raw_text.strip()
@@ -364,8 +419,9 @@ def generate_daily_report(
     drilldown: DrilldownResult,
     freshness: dict[str, Any] | None = None,
     market_context: dict[str, Any] | None = None,
+    ml_context: dict[str, Any] | None = None,
 ) -> LLMResult:
-    """Step C: Synthesize KPIs, drill-down, market ranking, and SOPs into a daily report."""
+    """Step C: Synthesize KPIs, drill-down, market ranking, ML predictions, and SOPs into a daily report."""
     knowledge_base_md = load_knowledge_base()
     kpi_json = _mask_json_for_llm(kpi_rows)
     high_risk_json = _mask_json_for_llm(high_risk_rows)
@@ -398,6 +454,32 @@ def generate_daily_report(
             + fetch_jp_appstore_top_grossing_games()
         )
 
+    ml_structure_section = ""
+    ml_section = ""
+    if ml_context is not None:
+        if ml_context.get("available"):
+            ml_payload = {
+                "kpi_forecast": ml_context.get("kpi_forecast", []),
+                "kpi_anomalies": ml_context.get("kpi_anomalies", []),
+                "high_risk_churn_players": ml_context.get("high_risk_churn_players", []),
+            }
+            ml_section = (
+                "\n\n### ML Forecast & Churn Predictions (mart_ml_kpi_forecast / mart_ml_player_churn_scores)\n"
+                + _mask_json_for_llm(ml_payload)
+            )
+            ml_structure_section = (
+                "\n5. **ML予測・離脱ドライバー分析 (mart_ml_* 準拠)**: "
+                "Summarize the next 7-day DAU and revenue (JPY) forecast ranges (95% intervals) from `mart_ml_kpi_forecast`, highlight any recent actual days breaching the 95% lower bound (`is_anomaly_below_lower_bound=true`), and detail top high-LTV / high-churn-probability players (`user_id` only, NEVER PII) with their ML top churn drivers (`top_churn_driver_1` / `top_churn_driver_2`) and retention actions grounded in `cs_vip_retention_sop.md`. NEVER invent ML forecasts, intervals, or probabilities."
+            )
+        else:
+            raw_warning = str(ml_context.get("warning", "")).strip() or "ML marts unavailable."
+            masked_warning, _ = mask_pii_data(raw_warning)
+            ml_section = (
+                "\n\n### ML Forecast & Churn Predictions (Skipped — Unavailable)\n"
+                f"- Notice: BigQuery ML predictions were unavailable for this run ({masked_warning}). "
+                "Skip the ML prediction section in this report and NEVER fabricate forecasts, intervals, or churn probabilities."
+            )
+
     drilldown_section = (
         f"- Triggered: {drilldown.needs_drilldown} (Executed: {drilldown.executed})\n"
         f"- Reason: {drilldown.reason}\n"
@@ -422,9 +504,9 @@ Write today's Daily LiveOps Inspection Report ({report_date_jst}, generated {gen
 1. **エグゼクティブサマリー / 核心結論**: Summarize DAU, paying users, total revenue (JPY), ARPPU, stage fail ratio, and High-risk open ticket pressure based strictly on the BigQuery data.
 2. **異常検知・深掘り分析 (Autonomous Drill-Down Findings)**: Explain key fluctuations and incorporate Step B drill-down findings (if no drill-down was needed or it was skipped, note that briefly).
 3. **VIP・高離脱リスクCS対応アクション (`cs_vip_retention_sop.md` 準拠)**: List concrete actions for High-risk open tickets (referencing `user_id` only, NEVER PII), explicitly citing the internal `cs_vip_retention_sop.md` SLAs (e.g., VIP >= 10,000 JPY within 2 hours) and compensation caps (300–1,000 Free Chrono Stones).
-4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against `game_ops_benchmarks.md`, the Japan App Store Top Grossing Games data below (highlighting Top 10, new entries, and rank surges >= +3 ONLY when `has_prev_day_baseline=true`; if cold-start or RSS fallback, explicitly state the Top 20 snapshot or fallback notice without inventing rank deltas), historical lessons from `event_postmortem_limited_gacha.md`, and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md`.
+4. **市場ベンチマーク・来月ロードマップ連携**: Compare performance against `game_ops_benchmarks.md`, the Japan App Store Top Grossing Games data below (highlighting Top 10, new entries, and rank surges >= +3 ONLY when `has_prev_day_baseline=true`; if cold-start or RSS fallback, explicitly state the Top 20 snapshot or fallback notice without inventing rank deltas), historical lessons from `event_postmortem_limited_gacha.md`, and upcoming milestones/KPI targets in `liveops_roadmap_next_month.md`.{ml_structure_section}
 
-Do not invent numbers not present in the BigQuery results, internal documents, or App Store ranking.{freshness_note}
+Do not invent numbers not present in the BigQuery results, ML predictions, internal documents, or App Store ranking.{freshness_note}
 
 ### Step A: Recent Daily KPIs (fct_daily_kpi_summary)
 {kpi_json}
@@ -438,7 +520,7 @@ Do not invent numbers not present in the BigQuery results, internal documents, o
 ### Internal Knowledge Base & Operational Benchmarks
 {knowledge_base_md}
 
-{market_section}
+{market_section}{ml_section}
 """.strip()
 
     return call_llm_with_meta(prompt, temperature=0.2)
@@ -774,7 +856,7 @@ def main() -> None:
 
     schema_yml = load_dbt_metadata()
 
-    print("[Step A] Pulling recent KPIs, High-risk CS tickets, and JP App Store market mart...")
+    print("[Step A] Pulling recent KPIs, High-risk CS tickets, JP App Store market mart, and ML predictions...")
     kpi_rows, high_risk_rows, step_a_billed = fetch_baseline_data(bq_client, project_id)
     market_ingest_status = os.environ.get("MARKET_INGEST_STATUS", "").strip().lower()
     market_context = fetch_latest_market_ranking(
@@ -782,10 +864,19 @@ def main() -> None:
         project_id,
         market_ingest_status=market_ingest_status,
     )
+    ml_context = fetch_ml_predictions(bq_client, project_id)
+    step_a_total_billed = (
+        step_a_billed
+        + int(market_context.get("bytes_billed", 0))
+        + int(ml_context.get("bytes_billed", 0))
+    )
     print(
         f"[Step A] KPI rows: {len(kpi_rows)} | High-risk CS rows: {len(high_risk_rows)} | "
         f"Market source: {market_context['source']} (baseline={market_context['has_prev_day_baseline']}) | "
-        f"Bytes billed: {step_a_billed + int(market_context.get('bytes_billed', 0)):,}"
+        f"ML available: {ml_context['available']} "
+        f"(forecast={len(ml_context['kpi_forecast'])}, anomalies={len(ml_context['kpi_anomalies'])}, "
+        f"churn={len(ml_context['high_risk_churn_players'])}) | "
+        f"Bytes billed: {step_a_total_billed:,}"
     )
 
     print("[Step B] Evaluating anomaly drill-down need...")
@@ -812,6 +903,7 @@ def main() -> None:
         drilldown=drilldown,
         freshness=freshness,
         market_context=market_context,
+        ml_context=ml_context,
     )
     report_path = save_report(
         report_date_jst=report_date_jst,
