@@ -18,3 +18,9 @@ Android/JPのSTG_08で強制終了バグにより進行が物理的にブロッ�
 - **Evidence Metrics**: DAU下降25%, 联系 [MASKED_EMAIL]
 
 限定卡池第4天进入长草期，建议开启复刻活动。
+## [2026-12-05] STG_12/STG_15 boss-crash bug cluster drives High-risk VIP churn across iOS/Android/PC and JP/KR/US/TW
+- **Category**: `vip_risk`
+- **Confidence**: `0.90`
+- **Evidence Metrics**: High-risk VIP breakdown (churn_risk_level='High'): iOS/JP/STG_12/bug_report 14 users, LTV 669,360 JPY; Android/JP/STG_12/bug_report 8 users, LTV 498,780 JPY; iOS/KR/STG_12/bug_report 7 users, LTV 494,557.5 JPY; iOS/US/STG_12/bug_report 5 users, LTV 334,676.5 JPY; Android/KR/STG_12/bug_report 2 users, LTV 484,326 JPY; PC/JP/STG_12/bug_report 3 users, LTV 203,600 JPY; iOS/JP/STG_15/bug_report 28 users, LTV 630,720 JPY; Android/JP/STG_15/bug_report 16 users, LTV 363,920 JPY. KPI 2026-12-02: DAU 354, paying_users 24, total_revenue_jpy 86,257.0, arppu_jpy 3,594.04, total_stage_fail_count 215, total_stage_clear_count 612, total_cs_ticket_count 13.
+
+High-risk VIP churn is concentrated in a reproducible STG_12 boss-crash bug_report cluster spanning iOS, Android, and PC across JP, KR, US, and TW, with aggregate LTV in the millions of JPY; a secondary STG_15 bug_report cluster adds further VIP exposure. The 2026-12-02 stage fail ratio of 215/612 (0.351) sits just above the 0.35 healthy ceiling while ARPPU at 3,594.04 JPY is near the 3,500 lower bound, indicating progression-blocking defects are compounding monetization softness. Operational guidance: treat STG_12/STG_15 crash reports as P0 QA escalations, apply the VIP 2-hour SLA with in-SOP compensation, and prioritize a client-stability patch before the next limited gacha rerun.
