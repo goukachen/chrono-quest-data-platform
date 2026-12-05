@@ -629,6 +629,42 @@ def test_distill_session_memories_masks_conversation_and_calls_llm(
     assert res[0]["confidence"] >= DISTILL_CONFIDENCE_THRESHOLD
 
 
+def test_build_distillation_prompt_enforces_cross_category_threshold_supersede() -> None:
+    messages = [
+        {
+            "role": "user",
+            "content": "From today, Core Whale / VIP LTV threshold is raised from 10,000 JPY to 50,000 JPY.",
+        },
+        {
+            "role": "assistant",
+            "content": "Understood, updating the VIP LTV threshold definition and related triage workflows.",
+        },
+    ]
+    existing_index = "\n".join(
+        [
+            "- [definitions] (mem_def_001) Core VIP LTV Threshold (10,000 JPY)",
+            "- [workflows] (mem_wf_002) VIP Triage for LTV >= 10,000 JPY",
+            "- [insights] (mem_ins_003) Churn Pattern for LTV >= 10,000 JPY",
+        ]
+    )
+
+    prompt = build_distillation_prompt(messages, existing_memory_index=existing_index)
+
+    assert "2. **Replace & Supersede**" in prompt
+    rule_2_section = prompt.split("2. **Replace & Supersede**", 1)[1].split(
+        "3. **Verifiable Evidence & Zero PII**", 1
+    )[0]
+    assert '"supersedes_id"' in rule_2_section
+    assert "definitions" in rule_2_section
+    assert "workflows" in rule_2_section
+    assert "insights" in rule_2_section
+    assert "threshold" in rule_2_section.lower()
+    assert "hardcode" in rule_2_section.lower()
+    assert "mem_def_001" in prompt
+    assert "mem_wf_002" in prompt
+    assert "mem_ins_003" in prompt
+
+
 # ----------------------------------------------------------------------
 # 5. ReAct LiveOps Agent Upgrades & Backward Compatibility Tests
 # ----------------------------------------------------------------------
