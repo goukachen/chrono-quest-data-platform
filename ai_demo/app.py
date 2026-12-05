@@ -881,14 +881,16 @@ def _render_hitl_distillation_panel(
         sup_item = existing_by_id.get(str(supersedes_id)) if supersedes_id else None
 
         with st.container(border=True):
-            top_left, top_right = st.columns([0.72, 0.28], vertical_alignment="center")
-            with top_left:
+            with st.container(
+                horizontal=True,
+                horizontal_alignment="distribute",
+                vertical_alignment="center",
+            ):
                 keep = st.checkbox(
                     "勾选收录此条目",
                     value=True,
                     key=f"distill_keep_{batch_id}_{idx}",
                 )
-            with top_right:
                 st.badge(
                     f"{cat} · 置信度 {confidence:.2f}",
                     color=badge_color,
