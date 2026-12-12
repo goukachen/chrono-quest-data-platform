@@ -18,3 +18,9 @@ Android/JPのSTG_08で強制終了バグにより進行が物理的にブロッ�
 - **Evidence Metrics**: DAU下降25%, 联系 [MASKED_EMAIL]
 
 限定卡池第4天进入长草期，建议开启复刻活动。
+## [2026-12-12] STG_12/STG_15 boss-crash bug_report cluster drives High-risk VIP churn and DAU plateau
+- **Category**: `anomaly_postmortem`
+- **Confidence**: `0.88`
+- **Evidence Metrics**: DAU 456 (2026-11-29) → 354 (2026-12-01, 2026-12-02); total_stage_fail_count 215 / total_stage_clear_count 612 on 2026-12-02 (fail ratio 0.351); High-risk cluster iOS/JP/STG_12 bug_report: high_risk_players=14, total_ltv_jpy=669,360.0, avg_ltv_jpy=47,811.43, open_tickets=15; Android/JP/STG_12 bug_report: high_risk_players=8, total_ltv_jpy=498,780.0, avg_ltv_jpy=62,347.5; iOS/KR/STG_12 bug_report: high_risk_players=7, total_ltv_jpy=497,586.94, avg_ltv_jpy=71,083.85; iOS/JP/STG_15 bug_report: high_risk_players=28, total_ltv_jpy=630,720.0, open_tickets=32; iOS/JP/STG_15 billing: high_risk_players=9, total_ltv_jpy=406,340.0, avg_ltv_jpy=45,148.89
+
+A concentrated High-risk VIP cluster reporting bug_report crashes on STG_12 (boss Phase 2 / ultimate animation force-close) and STG_15 (reward-button freeze / load hang) coincides with DAU plateauing at 354 after the 456 peak and stage fail ratio rising to 0.351. The STG_12 clusters alone carry ~1.67M JPY in combined LTV across iOS/JP, Android/JP, and iOS/KR, and the STG_15 bug_report cluster adds ~630K JPY, indicating progression-blocking crashes are directly threatening high-value retention. Future operations should auto-escalate any stage-fail × bug_report × last-active-aligned signal to P1+ QA triage, prioritize a STG_12/STG_15 crash patch ahead of the scheduled Week 4 fix, and enforce 2-hour SLA on the associated VIP billing tickets to prevent repeat of the compensation-delay churn pattern.
